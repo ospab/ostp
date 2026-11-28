@@ -1851,6 +1851,7 @@ impl Bridge {
             ))?;
             // UoT and TLS ride TCP: no timer-driven resends (TCP over TCP).
             machine.set_reliable_carrier(self.transport_mode != "udp");
+            machine.set_delay_on_reliable(true);
 
             let start = Instant::now();
             let action = match machine.on_event(OstpEvent::Start) {
