@@ -1,0 +1,40 @@
+name: Load test
+
+# Measures delay and throughput over an emulated 100 Mbit/s path (see
+# scripts/bench/loadtest.py). Runs on pushes to bench/** branches only.
+on:
+  push:
+    branches: ['bench/**']
+
+jobs:
+  loadtest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: bench-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: bench-
+      - name: Dummy dist for rust-embed
+        run: mkdir -p ostp-control/dist && touch ostp-control/dist/index.html
+      - name: Build
+        run: cargo build --release --bin ostp
+      - name: Load test
+        run: |
+          sudo modprobe sch_netem || sudo apt-get install -y linux-modules-extra-$(uname -r)
+          sudo python3 scripts/bench/loadtest.py target/release/ostp 60 | tee result.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: loadtest
+          path: |
+            result.txt
+            /tmp/ostp-bench/*.log
