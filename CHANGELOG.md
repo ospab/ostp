@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+## [0.5.0-beta.3] - 2026-11-28
+
 ## [0.5.0-beta.2] - 2026-11-27
 
 ### Fixed
