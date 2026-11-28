@@ -88,6 +88,15 @@ pub struct CongestionController {
     /// again: several frames lost from one burst used to cut the window by
     /// 0.7 for each of them.
     last_reduction: Option<Instant>,
+    /// While set, the window is held at `PROBE_RTT_PACKETS` so the queue
+    /// drains and the path's own round trip shows (see `update_rtt`).
+    probe_until: Option<Instant>,
+    /// The lowest sample of the running probe.
+    probe_min: Duration,
+    /// The floors of the last `FLOOR_HISTORY` windows; `min_rtt` is their
+    /// lowest, so one window with a standing queue does not raise the floor.
+    floors: [Option<Duration>; FLOOR_HISTORY],
+    floor_next: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,6 +113,12 @@ const INITIAL_CWND_PACKETS: u64 = 32;
 const MIN_CWND_PACKETS: u64 = 2;
 /// Min RTT expiry window (after which we re-probe)
 const MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
+/// How long a probe for the floor lasts, at least (one smoothed RTT if longer),
+/// and the window during it, as BBR's ProbeRTT does.
+const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
+const PROBE_RTT_PACKETS: u64 = 4;
+/// Windows (of `MIN_RTT_EXPIRY`) the floor is taken over.
+const FLOOR_HISTORY: usize = 6;
 /// Absolute ceiling on the congestion window, in packets: about 11 MB at a
 /// 1350-byte MTU, the bandwidth-delay product of 1 Gbit/s at 90 ms. The old
 /// 1024 (1.4 MB) capped one session at ~275 Mbit/s at 40 ms and ~180 Mbit/s
@@ -189,6 +204,10 @@ impl CongestionController {
             k: 0.0,
             w_est: 0.0,
             last_reduction: None,
+            probe_until: None,
+            probe_min: Duration::MAX,
+            floors: [None; FLOOR_HISTORY],
+            floor_next: 0,
         }
     }
 
@@ -269,7 +288,16 @@ impl CongestionController {
 
     /// Returns the current congestion window in packets.
     pub fn cwnd_packets(&self) -> usize {
-        (self.cwnd / self.mtu).max(MIN_CWND_PACKETS) as usize
+        (self.window() / self.mtu).max(MIN_CWND_PACKETS) as usize
+    }
+
+    /// The window that applies now: `cwnd`, or a few packets while probing
+    /// for the path's floor. (A probe that gets no ACK ends by itself.)
+    fn window(&self) -> u64 {
+        match self.probe_until {
+            Some(until) if Instant::now() < until + Duration::from_secs(1) => self.cwnd.min(PROBE_RTT_PACKETS * self.mtu),
+            _ => self.cwnd,
+        }
     }
 
     /// Returns the current pacing rate in bytes/sec.
@@ -304,7 +332,7 @@ impl CongestionController {
 
     /// Returns how many bytes can still be sent.
     pub fn available_cwnd(&self) -> u64 {
-        self.cwnd.saturating_sub(self.bytes_in_flight)
+        self.window().saturating_sub(self.bytes_in_flight)
     }
 
     /// Returns the recommended retransmit budget per tick.
@@ -319,7 +347,7 @@ impl CongestionController {
 
     /// Check whether we can send more data.
     pub fn can_send(&self) -> bool {
-        self.bytes_in_flight < self.cwnd
+        self.bytes_in_flight < self.window()
     }
 
     /// Record that we sent `bytes` of data.
@@ -361,6 +389,10 @@ impl CongestionController {
 
     /// Congestion-window growth shared by both ACK paths (slow start / probe).
     fn grow_window(&mut self, bytes: u64) {
+        // The window is not what limits during a probe: neither grow nor cut it.
+        if self.probe_until.is_some() {
+            return;
+        }
         // ── Delay-based congestion signal ────────────────────────────────────
         // A loss-only controller is blind on a deeply-buffered path, and mobile
         // carrier buffers are very deep: they absorb a burst instead of dropping
@@ -579,23 +611,52 @@ impl CongestionController {
 
     // ── Private ──────────────────────────────────────────────────────────────
 
+    fn push_floor(&mut self, floor: Duration) {
+        self.floors[self.floor_next % FLOOR_HISTORY] = Some(floor);
+        self.floor_next = self.floor_next.wrapping_add(1);
+    }
+
     fn update_rtt(&mut self, rtt: Duration, now: Instant) {
-        // So little in flight cannot have built a queue: a sample far above
-        // the floor means the path itself got slower (a new route, or a path
-        // that changed while the session sat idle). Taken for a queue, it
-        // ended slow start at the initial window and left CUBIC to climb from
-        // there for tens of seconds. A later, lower sample lowers it again.
-        if self.rtt_initialized
+        if let Some(until) = self.probe_until {
+            self.probe_min = self.probe_min.min(rtt);
+            if now >= until {
+                // The probe is over: its lowest sample is this window's floor.
+                self.probe_until = None;
+                self.push_floor(self.probe_min);
+                self.min_rtt = self.floors.iter().flatten().copied().min().unwrap_or(rtt);
+                self.min_rtt_stamp = now;
+            }
+        } else if self.rtt_initialized
             && rtt > self.min_rtt.saturating_mul(2)
             && self.bytes_in_flight <= INITIAL_CWND_PACKETS * self.mtu
         {
+            // So little in flight cannot have built a queue: a sample far above
+            // the floor means the path itself got slower (a new route, or a path
+            // that changed while the session sat idle). Taken for a queue, it
+            // ended slow start at the initial window and left CUBIC to climb from
+            // there for tens of seconds. A later, lower sample lowers it again.
+            self.floors = [None; FLOOR_HISTORY];
+            self.push_floor(rtt);
             self.min_rtt = rtt;
             self.min_rtt_stamp = now;
-        }
-        // Update windowed minimum RTT (for pacing)
-        if rtt < self.min_rtt || now.duration_since(self.min_rtt_stamp) >= MIN_RTT_EXPIRY {
+        } else if rtt < self.min_rtt {
+            self.push_floor(rtt);
             self.min_rtt = rtt;
             self.min_rtt_stamp = now;
+        } else if now.duration_since(self.min_rtt_stamp) >= MIN_RTT_EXPIRY {
+            // The floor is due for a new look. It is not replaced by the
+            // current sample: with a queue standing, that made the queue the new
+            // floor, the delay signal then allowed four times as much, and the
+            // delay grew every window, to seconds. Drain first (BBR's
+            // ProbeRTT), then measure. Without the delay signal (the server on a
+            // reliable carrier) the floor only paces, and follows.
+            if self.delay_signal {
+                self.probe_until = Some(now + PROBE_RTT_DURATION.max(self.srtt));
+                self.probe_min = Duration::MAX;
+            } else {
+                self.min_rtt = rtt;
+                self.min_rtt_stamp = now;
+            }
         }
 
         // Update SRTT and RTTVAR per RFC 6298
@@ -609,6 +670,8 @@ impl CongestionController {
             self.rttvar = rtt / 2;
             self.min_rtt = rtt;
             self.min_rtt_stamp = now;
+            self.floors = [None; FLOOR_HISTORY];
+            self.push_floor(rtt);
             self.rtt_initialized = true;
         } else {
             // RTTVAR = (3/4) * RTTVAR + (1/4) * |SRTT - R|
@@ -1061,4 +1124,29 @@ mod tests {
         assert!(cc.pacing_available() < before);
         assert_eq!(cc.bytes_in_flight, 0, "a retransmit is not new data in flight");
     }
+
+    /// A queue that stands across a floor window does not become the floor:
+    /// the controller drains first and measures, so the floor stays the path's.
+    #[test]
+    fn a_standing_queue_does_not_ratchet_the_floor() {
+        let mut cc = CongestionController::new(1200);
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        cc.bytes_in_flight = 200 * 1200;
+        cc.update_rtt(ms(40), t0);
+        let mut probes = 0;
+        for i in 1..=300u64 {
+            let now = t0 + ms(i * 100);
+            let probing = cc.probe_until.is_some();
+            // While probing the queue drains and the path shows through.
+            cc.update_rtt(if probing { ms(45) } else { ms(200) }, now);
+            if !probing && cc.probe_until.is_some() {
+                probes += 1;
+                assert!(cc.window() <= PROBE_RTT_PACKETS * cc.mtu);
+            }
+        }
+        assert!(probes >= 2, "the floor was probed");
+        assert!(cc.min_rtt <= ms(45), "floor {:?}", cc.min_rtt);
+    }
 }
+

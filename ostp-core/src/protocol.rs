@@ -393,6 +393,8 @@ pub struct ProtocolMachine {
     /// only when the peer NACKs a gap or after the session moved to another
     /// connection, where what was in flight on the old one is gone.
     reliable_carrier: bool,
+    /// See `set_delay_on_reliable`.
+    delay_on_reliable: bool,
     /// Frames the reliable carrier's send queue can take this tick, as the
     /// sending side measured it (`set_carrier_room`); `None`: no limit known.
     /// Retransmissions are held to it like new data is: after a move to a new
@@ -607,6 +609,7 @@ impl ProtocolMachine {
             frame_give_up: FRAME_GIVE_UP,
             cc: CongestionController::new(mtu as u64),
             reliable_carrier: false,
+            delay_on_reliable: false,
             carrier_room: None,
             path_changed_at: None,
             last_nacked_nonce: None,
@@ -700,13 +703,23 @@ impl ProtocolMachine {
         self.carrier_room = room;
     }
 
+    /// Keeps the delay signal on over a reliable carrier too. For the client:
+    /// its upload goes into a TCP connection whose own (loss-based) congestion
+    /// control fills the path's buffer to seconds of delay, and nothing else
+    /// holds it back. The server leaves it off: its sending is limited by the
+    /// connection's queue.
+    pub fn set_delay_on_reliable(&mut self, on: bool) {
+        self.delay_on_reliable = on;
+        self.cc.set_delay_signal(!self.reliable_carrier || on);
+    }
+
     /// Whether datagrams ride a reliable byte stream (UDP-over-TCP or TLS)
     /// rather than UDP; see the `reliable_carrier` field. Safe to change at
     /// any time, the peer is not affected.
     pub fn set_reliable_carrier(&mut self, reliable: bool) {
         let changed = self.reliable_carrier != reliable;
         self.reliable_carrier = reliable;
-        self.cc.set_delay_signal(!reliable);
+        self.cc.set_delay_signal(!reliable || self.delay_on_reliable);
         // The size of a datagram does not matter on a byte stream: discovery
         // stops and the configured size is used. (Not restarted when nothing
         // changed: a repeated call must not send a running discovery back to
