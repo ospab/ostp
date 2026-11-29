@@ -6,6 +6,7 @@ Each document exists in English (`en/`) and Russian (`ru/`) with the same conten
 
 | Topic | English | Русский | What is in it |
 |---|---|---|---|
+| CLI | [cli.md](en/cli.md) | [cli.md](ru/cli.md) | Every `ostp` command and flag; what it changes on disk and in the running service; root; restart; output |
 | Client configuration | [client-config.md](en/client-config.md) | [client-config.md](ru/client-config.md) | Every field of a client `config.json`: type, default, allowed values, what it does; full example |
 | Server configuration | [server-config.md](en/server-config.md) | [server-config.md](ru/server-config.md) | Every field of a server `config.json`: type, default, allowed values, what it does; full example; relay mode; hot reload |
 | Client | [client.md](en/client.md) | [client.md](ru/client.md) | Proxy and TUN modes, transports, recovery and roaming, exclusions, multiplexing |

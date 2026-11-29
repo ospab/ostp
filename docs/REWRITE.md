@@ -14,8 +14,7 @@ Status: postponed. The current pages are incomplete and will be replaced.
 ## Страницы по порядку важности
 | # | Файл | Содержание | Откуда брать |
 |---|---|---|---|
-| 1 | `cli.md` | каждая команда и флаг | `ostp/src/main.rs`, `ostp/src/*_cmd.rs` |
-| 2 | `overview.md` | проблема (DPI), решение, сравнение, слабые стороны | `ostp-core`, `ostp-server/src/transport` |
-| 3 | `design.md` | решения: что, почему, чего стоит | `CHANGELOG.md`, `en/v6-*-design.md` |
-| 4 | `specification.md` | протокол в форме RFC | `ostp-core/src` |
-| 5 | `server.md`, `client.md`, `apps.md`, `links.md`, `api.md` | руководства | соответствующий код |
+| 1 | `overview.md` | проблема (DPI), решение, сравнение, слабые стороны | `ostp-core`, `ostp-server/src/transport` |
+| 2 | `design.md` | решения: что, почему, чего стоит | `CHANGELOG.md`, `en/v6-*-design.md` |
+| 3 | `specification.md` | протокол в форме RFC | `ostp-core/src` |
+| 4 | `server.md`, `client.md`, `apps.md`, `links.md`, `api.md` | руководства | соответствующий код |
