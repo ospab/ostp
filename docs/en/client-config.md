@@ -123,7 +123,7 @@ What lies under OSTP. `null` = all defaults. Old `transport` = `carrier`; if bot
 | `tls_insecure` | boolean | `false` | **Testing only:** accept any server certificate. Anyone can impersonate the server. Link `insecure=1`. |
 | `ws_path` | string or `null` | `null` | Secret HTTP-upgrade path when a web server (nginx/apache/caddy) on 443 forwards to OSTP; must match server `tls.ws_path`. Empty string = unset. Link `path=`. |
 
-Removed in 0.4.7, ignored if present, `ostp migrate` deletes: `tcp_fragmentation`, `frag_chunk`, `frag_sleep`, `junk_pc`, `junk_ps`. `type=` in a link is separate from `carrier.mode`: `udp`, `uot`, `tcp`, `http` (= uot), `tls=1`, `path=`, `sni=`, `insecure=1`.
+Removed in 0.4.7, ignored if present. `ostp migrate` removes them under `transport`: `tcp_fragmentation`, `frag_chunk`, `frag_sleep`, `junk_pc`, `junk_ps`. `type=` in a link is separate from `carrier.mode`: `udp`, `uot`, `tcp`, `http` (= uot), `tls=1`, `path=`, `sni=`, `insecure=1`.
 
 ## log
 
@@ -137,4 +137,4 @@ Removed in 0.4.7, ignored if present, `ostp migrate` deletes: `tcp_fragmentation
 
 ## migrate
 
-`ostp migrate [--dry-run]` upgrades `config_version` to 6, renames `transport`→`carrier`, deletes removed keys, prints unknown keys with suggestions. Never automatic. A dated copy is kept when replacing (`*.json.7.bak`). Not needed for reading: unknown keys are ignored anyway.
+`ostp migrate [--dry-run]` upgrades `config_version` to 6, deletes removed keys, strips `null`s, removes `tun.wintun_path`, `tun.ipv4_address`, `transport.wss`, `transport.stealth_sni`; prints unknown keys with suggestions. Never automatic. A dated copy is kept when replacing (`*.json.7.bak`). Not needed for reading: unknown keys are ignored anyway.

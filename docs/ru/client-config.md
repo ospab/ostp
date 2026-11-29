@@ -123,7 +123,7 @@ TUN захватывает IPv6, кроме случая, когда сам се
 | `tls_insecure` | boolean | `false` | **Только для тестов:** принимать любой сертификат сервера. Любой может выдать себя за сервер. `insecure=1` в ссылке. |
 | `ws_path` | строка или `null` | `null` | Секретный HTTP-upgrade путь, когда веб-сервер (nginx/apache/caddy) на 443 пробрасывает на OSTP; должен совпадать с `tls.ws_path` сервера. Пустая строка = не задано. `path=` в ссылке. |
 
-Удалено в 0.4.7, игнорируется, `ostp migrate` удаляет: `tcp_fragmentation`, `frag_chunk`, `frag_sleep`, `junk_pc`, `junk_ps`. `type=` в ссылке отдельно от `carrier.mode`: `udp`, `uot`, `tcp`, `http` (= uot), `tls=1`, `path=`, `sni=`, `insecure=1`.
+Удалено в 0.4.7, игнорируется. `ostp migrate` удаляет под `transport`: `tcp_fragmentation`, `frag_chunk`, `frag_sleep`, `junk_pc`, `junk_ps`. `type=` в ссылке отдельно от `carrier.mode`: `udp`, `uot`, `tcp`, `http` (= uot), `tls=1`, `path=`, `sni=`, `insecure=1`.
 
 ## log
 
@@ -137,4 +137,4 @@ TUN захватывает IPv6, кроме случая, когда сам се
 
 ## migrate
 
-`ostp migrate [--dry-run]` поднимает `config_version` до 6, переименовывает `transport`→`carrier`, удаляет удалённые ключи, печатает неизвестные ключи с подсказками. Никогда не автоматически. При замене оставляется копия с датой (`*.json.7.bak`). Для чтения не нужно: неизвестные ключи и так игнорируются.
+`ostp migrate [--dry-run]` поднимает `config_version` до 6, удаляет удалённые ключи, убирает `null`, удаляет `tun.wintun_path`, `tun.ipv4_address`, `transport.wss`, `transport.stealth_sni`; печатает неизвестные ключи с подсказками. Никогда не автоматически. При замене оставляется копия с датой (`*.json.7.bak`). Для чтения не нужно: неизвестные ключи и так игнорируются.
