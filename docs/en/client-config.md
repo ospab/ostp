@@ -10,7 +10,6 @@ A file written by hand needs `mode`, `server`, `access_key`. `ostp check` requir
 
 - `ostp --config PATH`. Without it `/etc/ostp/config.json` on Unix, `config.json` in the current directory on Windows.
 - JSON; `//` and `/* */` comments are allowed. Unknown keys are ignored. A key with a wrong type or bad value fails. `config_version` currently `6`; `ostp migrate` upgrades.
-- `log_level` is accepted, no effect.
 - `ostp connect <link>` and `ostp import <link>` build this file from an `ostp://` link. `ostp setup` asks questions and writes it. The apps keep their own profile store.
 
 ## What takes effect without a restart
@@ -23,7 +22,6 @@ Nothing here is re-read while the client runs. A change applies on the next star
 {
   "mode": "client",
   "config_version": 6,
-  "log_level": "info",
 
   "server": "vpn.example.com:50000",
   "access_key": "3f8a… (matches one access_keys entry on the server)",
@@ -33,10 +31,7 @@ Nothing here is re-read while the client runs. A change applies on the next star
 
   "tun": {
     "enable": false,
-    "wintun_path": "./wintun.dll",
-    "ipv4_address": "10.1.0.2/24",
     "dns": "1.1.1.1",
-    "stack": "system",
     "kill_switch": false
   },
 
@@ -89,7 +84,6 @@ Nothing here is re-read while the client runs. A change applies on the next star
 | `send_hwid` | boolean or `null` | `null` (= `false`) | Send a device id (a hash made for the server; see hwid) when fetching a subscription. Only the subscription server sees it. Off unless turned on. |
 | `gui` | any JSON or `null` | `null` | Passed through, read by the apps; ignored by the core. Not written by the CLI. |
 | `config_version` | integer or `null` | `null` | Schema version. Currently `6`. `ostp migrate`. |
-| `log_level` | string or `null` | `null` | Accepted, no effect. |
 
 Fields that are not in a client file (runtime only, used by apps embedding the core): `local_proxy.connect_timeout_ms` (15000 ms), `ostp.handshake_timeout_ms` (5000 ms), `ostp.io_timeout_ms` (2500 ms), `ostp.local_bind_addr` (`0.0.0.0:0`), `mode` runtime `proxy`/`tun`, `dns_server`. A client file cannot set them; `tun.dns` sets `dns_server` in TUN mode.
 
@@ -100,11 +94,8 @@ Fields that are not in a client file (runtime only, used by apps embedding the c
 | Field | Type | Default | What it does and when to change it |
 |---|---|---|---|
 | `enable` | boolean | required inside `tun` | `true` = TUN. |
-| `wintun_path` | string or `null` | `"./wintun.dll"` (written by templates) | **Parsed, no effect in `ostp`.** The CLI uses `wintun.dll` next to the binary. Apps pass it themselves. |
-| `ipv4_address` | string or `null` | `"10.1.0.2/24"` (written by templates) | **Parsed, no effect in `ostp`.** The interface address is chosen by the code. |
 | `dns` | string or `null` | `null` = `"1.1.1.1"` (written by `ostp setup`) | DNS server set on the TUN interface; queries to it go through the tunnel. Server-side filtering is `dns.` on the server. `null` = system choice. |
-| `stack` | string or `null` | `"system"` | **Parsed, no effect in `ostp`.** `ostp check` reads it; nothing uses it. |
-| `kill_switch` | boolean or `null` | `null` (= `false`) | When the tunnel drops, traffic cannot leave outside it. Linux and macOS: blackhole routes. Windows: not available, a warning is printed. `null`/`false` off. |
+| `kill_switch` | boolean or `null` | `null` (= `false`) | When the tunnel drops, traffic cannot leave outside it. Linux and macOS: blackhole routes. Only on Linux and macOS; on Windows `kill_switch` has no effect. `null`/`false` off. |
 
 TUN also captures IPv6, not when the server itself is reached over IPv6; exclusions still apply. On Windows DNS and IPv6 leaks outside the tunnel are blocked with firewall rules regardless. Not in the config: TUN address, MTU (`mtu`, default 1140; IPv6 never below 1280), IPv6 address `fd00:1:fd00:1:fd00:1:fd00:1`.
 
