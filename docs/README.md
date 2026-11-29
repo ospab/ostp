@@ -1,5 +1,7 @@
 # OSTP documentation
 
+> Документация переписывается позже: [план](REWRITE.md). The documentation is due for a rewrite: [plan](REWRITE.md).
+
 Each document exists in English (`en/`) and Russian (`ru/`) with the same content. Installation and a quick start are in the [README](../README.md).
 
 | Topic | English | Русский | What is in it |
