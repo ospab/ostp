@@ -10,7 +10,6 @@ This page lists every field of the server's `config.json`. The same file is read
 - The file is JSON. `//` line comments and `/* ... */` block comments are allowed. Unknown keys are ignored; a key with a wrong type or a bad value makes `ostp check` and `ostp` fail.
 - `mode` is `"server"`. It selects the server configuration shape. The other values are `"client"` and `"relay"` (see [Relay mode](#relay-mode)).
 - `config_version` is an integer, the schema version this file was written for. Current version: `6`. A file without it loads as an older version. Nothing upgrades the file by itself; `ostp migrate` rewrites it, `ostp migrate --dry-run` shows what would change.
-- `log_level` is a string or `null`, `null` by default. It is read but has no effect. Verbosity is not a server setting: `log.privacy` controls what log lines may say, not how many there are.
 
 `ostp check` validates the file and prints a summary. `ostp` re-reads parts of the file on the fly (see [What takes effect without a restart](#what-takes-effect-without-a-restart)).
 
@@ -27,7 +26,6 @@ A server config with every section filled in. Fields you leave out take the defa
   // OSTP Server Configuration
   "mode": "server",
   "config_version": 6,
-  "log_level": "info",
 
   "listen": ["0.0.0.0:50000", "[::]:50000"],
   "bind_ip": null,
@@ -191,7 +189,6 @@ A server config with every section filled in. Fields you leave out take the defa
 | `protocol` | object or `null` | `null` | Wire protocol. See [protocol](#protocol). |
 | `server_info` | object or `null` | `null` | Operator info sent to clients inside the tunnel. See [server_info](#server_info). Read by `ostp-server` straight from the JSON; `ostp check` does not validate it. |
 | `config_version` | integer or `null` | `null` | Schema version. Currently `6`. `ostp migrate` uses it. |
-| `log_level` | string or `null` | `null` | Read, no effect. |
 
 ## access_keys
 
@@ -383,11 +380,21 @@ The server re-reads `config.json` every 5 seconds. Only if `mode` is `"server"` 
 - `access_keys` (all fields; keys removed from the file stop working; traffic counters of removed keys are dropped; limits updated);
 - `server_info`.
 
-Everything else — `listen`, `bind_ip`, `debug`/`log`, `outbound`, `api`, `fallback`, `tls`, `subscription`, `dns`, `overnet`, `warp`, `local_access`, `protocol`, `domain`, `config_version`, `log_level` — is read at start; change it and restart. The CLI `ostp manage ...` and `ostp panel` commands edit the file under a lock and write it atomically; `access_keys` changes take effect within 5 seconds on a running server, everything else needs `ostp restart`.
+Everything else — `listen`, `bind_ip`, `debug`/`log`, `outbound`, `api`, `fallback`, `tls`, `subscription`, `dns`, `overnet`, `warp`, `local_access`, `protocol`, `domain`, `config_version` — is read at start; change it and restart. The CLI `ostp manage ...` and `ostp panel` commands edit the file under a lock and write it atomically; `access_keys` changes take effect within 5 seconds on a running server, everything else needs `ostp restart`.
 
 ## Relay mode
 
-`mode = "relay"`, `ostp init relay`. A transparent relay in front of an OSTP server. No keys, no config beyond the addresses; sessions are authenticated end-to-end by the target server, which drops anything that fails. No hot reload, no `log_level` effect.
+`mode = "relay"`, `ostp init relay`. A relay node in front of an OSTP server. Clients point at the relay; the relay forwards every byte to a fixed upstream OSTP server unchanged. `Client -> relay -> target server`.
+
+**No authentication on the relay.** The relay makes no security decisions: no access keys, no handshake checks, nothing parsed or rewritten. Sessions are authenticated end-to-end by the target server (Noise with a PSK derived from `access_key`); anything that fails is dropped there. The relay holds no keys. It forwards only to one fixed upstream and returns replies only to the sender, so it is not a reflector; amplification is 1. `access_key`, `protocol`, `tls`, `dns`, `outbound`, `api`, `fallback`, `subscription`, `warp`, `overnet`, `local_access`, `server_info` are not read in relay mode.
+
+The relay does bound resource use: at most 4096 concurrent UDP sessions and 4096 concurrent TCP connections; new sessions are admitted at 200/s with a burst of 200; an idle UDP session is reclaimed after 120 s; upstream resolve timeout 5 s (UDP) / connect timeout 8 s (TCP).
+
+**UDP.** One upstream socket per client `host:port`; the client's datagrams are forwarded verbatim; replies from the upstream go back to that client only. Session keyed by client address. Same listen port as TCP.
+
+**TCP.** Every incoming TCP connection is spliced byte-for-byte to `upstream_tcp`, `TCP_NODELAY` on both sides, no parsing. This carries plain UoT and TLS-on-TCP unchanged (the relay never sees inside TLS; the target's TLS listener terminates it).
+
+**No hot reload.** Config is read at start. Log privacy as `log.privacy`, `debug` as legacy.
 
 ```json
 {
