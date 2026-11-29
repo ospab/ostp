@@ -6,6 +6,8 @@ Each document exists in English (`en/`) and Russian (`ru/`) with the same conten
 
 | Topic | English | Русский | What is in it |
 |---|---|---|---|
+| Client configuration | [client-config.md](en/client-config.md) | [client-config.md](ru/client-config.md) | Every field of a client `config.json`: type, default, allowed values, what it does; full example |
+| Server configuration | [server-config.md](en/server-config.md) | [server-config.md](ru/server-config.md) | Every field of a server `config.json`: type, default, allowed values, what it does; full example; relay mode; hot reload |
 | Client | [client.md](en/client.md) | [client.md](ru/client.md) | Proxy and TUN modes, transports, recovery and roaming, exclusions, multiplexing |
 | Server | [server.md](en/server.md) | [server.md](ru/server.md) | Dispatcher, attack mitigation, roaming, management API and web panel, `ostp manage`, server key, key expiry, server info, log privacy, DNS, fallback listener, outbound proxy, WARP, overnet, relay node |
 | Domains and TLS | [tls.md](en/tls.md) | [tls.md](ru/tls.md) | TLS on 443, how the server tells connections apart, `ostp cert`, web servers, renewal, subscriptions |
