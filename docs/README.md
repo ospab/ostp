@@ -33,7 +33,7 @@ The same pages exist in English (`en/`) and Russian (`ru/`). They are published 
 |---|---|---|
 | Architecture / Архитектура | [architecture.md](en/architecture.md) | [architecture.md](ru/architecture.md) |
 | Obfuscation and what is secret / Обфускация и что секретно | [obfuscation.md](en/obfuscation.md) | [obfuscation.md](ru/obfuscation.md) |
-| Protocol specification / Спецификация протокола | [specification.md](en/specification.md) | [specification.md](ru/specification.md) |
+| Protocol specification (RFC style) / Спецификация протокола (в форме RFC) | [specification.md](en/specification.md) | только на английском: [specification.md](en/specification.md) |
 
 ## Design history / История решений
 

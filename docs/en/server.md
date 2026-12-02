@@ -188,7 +188,7 @@ A server can tell its clients who runs it. The `server_info` section of the conf
 
 `name`, `location` and `contact` are one line of up to 128 characters; `about` is Markdown of up to 8 KiB (the apps render a safe subset; the server passes the text as it is). Set it with `ostp manage server-info`, in the panel (*Configuration → Server info*) or in the file; the running server reads changes within a few seconds.
 
-Clients get it only inside an established session, never before or outside a connection: nothing new for a prober to read. With it the server reports its version, what it offers (`udp`, and `tls` when configured), the log privacy mode, whether it reaches IPv6 and whether its DNS filter is on, plus the asking key's traffic, limit, expiry and device limit. The format is in [specification.md](specification.md#83-server-info-v5-and-v6). `ostp manage status` and the panel's `GET /server/info` show the same `operator` and `server` parts.
+Clients get it only inside an established session, never before or outside a connection: nothing new for a prober to read. With it the server reports its version, what it offers (`udp`, and `tls` when configured), the log privacy mode, whether it reaches IPv6 and whether its DNS filter is on, plus the asking key's traffic, limit, expiry and device limit. The format is in [specification.md](specification.md#85-server-information). `ostp manage status` and the panel's `GET /server/info` show the same `operator` and `server` parts.
 
 ---
 

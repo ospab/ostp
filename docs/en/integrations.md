@@ -66,7 +66,7 @@ The setting *Use the tunnel for subscriptions and updates* (on by default, in bo
 
 ### Server info and key expiry
 
-A server sends its info to a connected client only inside the tunnel (see [specification.md](specification.md#83-server-info-v5-and-v6)). The client asks for it once after each connection when the server says it supports it, and on demand:
+A server sends its info to a connected client only inside the tunnel (see [specification.md](specification.md#85-server-information)). The client asks for it once after each connection when the server says it supports it, and on demand:
 
 - Rust (desktop, Tauri): `ostp_client::app::server_info() -> Option<String>` returns the latest JSON (`operator`, `server`, `key`), `None` before it arrived or with a server that does not support it; it is cleared when a new connection starts and kept after the tunnel stops. `ostp_client::app::request_server_info() -> bool` asks again (false, nothing sent, while no connected server supports it); `BridgeCommand::RequestServerInfo` does the same through the bridge's command channel.
 - Android: `OstpClientSdk.getServerInfo(): String` (the JSON, or `""`) and `OstpClientSdk.requestServerInfo(): Boolean`.

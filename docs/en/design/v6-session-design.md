@@ -103,7 +103,7 @@ The receiver cannot learn from a frame it never got, so the sender says it. One 
 ## Streams
 
 - **Half-close.** A new `Fin` message (RelayMessage tag 13) says "I will write no more"; the other direction keeps flowing. The stream is released when both sides have sent `Fin`. `Close` keeps meaning "abort", and now carries a one-byte reason.
-- **Flow control is mandatory.** The per-stream credit negotiated in 0.4.7 (§8.1) becomes part of every stream, and the server no longer resets a stream with 32 MiB waiting: the window is what holds the sender.
+- **Flow control is mandatory.** The per-stream credit negotiated in 0.4.7 (§9.3 of the specification) becomes part of every stream, and the server no longer resets a stream with 32 MiB waiting: the window is what holds the sender.
 - **UDP is not a stream.** `UdpData` becomes an unsequenced, unretransmitted frame (a new kind) that ignores the ordering above and counts against the congestion window only. A lost datagram is lost, as on the real path; the application above (QUIC, DNS) recovers it.
 
 ## Ending the session
@@ -137,8 +137,8 @@ The client stops, shows the reason and does not retry by itself. This does not w
 
 ## Differences from the plan
 - A frame that authenticates but cannot be read (a newer peer's kind, a malformed field) is recorded, acknowledged and ignored in v6. Refusing it was the first idea and it stalls the session: the hole at its nonce is resent into for minutes.
-- Timer loss counts as a congestion signal on UDP, and a reliable carrier (TCP, TLS) resends only after 5 s or after a move; the plan treated both carriers alike. See [specification.md](../specification.md) §9.1.
-- The `KeepAlive` frame kind also carries the path MTU probe, and an `Abandon` with reason 0 closes the hole of a lost probe or datagram (automatic MTU, [specification.md](../specification.md) §9.8). Not in the plan.
+- Timer loss counts as a congestion signal on UDP, and a reliable carrier (TCP, TLS) resends only after 5 s or after a move; the plan treated both carriers alike. See [specification.md](../specification.md) §10.4 and §10.8.
+- The `KeepAlive` frame kind also carries the path MTU probe, and an `Abandon` with reason 0 closes the hole of a lost probe or datagram (automatic MTU, [specification.md](../specification.md) §12). Not in the plan.
 - A stall detector resends the oldest frame at once when data is in flight and no ACK moves for `max(4×SRTT, 1 s)` (§9.9). Not in the plan.
 - `Features` is still sent in v6, only to negotiate server information (bit 2); flow control needs no bit.
 - Reason 1 of the session `Close` is never sent by the server (stage 3). Reason 6, key expired, was added after the first table.
