@@ -199,55 +199,42 @@ impl Router {
         crate::outbound::connect_udp_target(target, cfg.as_ref(), self.bind_ip.as_deref(), self.debug, server_udp).await
     }
     
-    /// Establish a UDP session router that can dynamically route packets
+    /// A UDP session router with the proxy set up now, on `server_udp`, which
+    /// also carries the direct datagrams of `UdpSessionRouter::send_to`.
     /// `client` is the client's address, whose remembered names (see
     /// `ip_names`) the rules match datagrams to an address against.
     pub async fn route_udp_associate(&self, server_udp: std::sync::Arc<tokio::net::UdpSocket>, client: std::net::IpAddr) -> UdpSessionRouter {
+        let session = self.udp_session(Some(server_udp.clone()), client);
+        let _ = session.proxy.get_or_init(|| session.connect_proxy(Some(server_udp))).await;
+        session
+    }
+
+    /// A UDP session router that has opened nothing: no socket of its own and
+    /// no connection to the outbound proxy. The caller sends direct datagrams
+    /// from sockets it connects to the address `UdpSessionRouter::plan` names;
+    /// the SOCKS5 UDP ASSOCIATE is made by the first datagram `plan` sends to
+    /// the proxy, and by none otherwise.
+    pub fn route_udp_lazy(&self, client: std::net::IpAddr) -> UdpSessionRouter {
+        self.udp_session(None, client)
+    }
+
+    fn udp_session(&self, server_udp: Option<std::sync::Arc<tokio::net::UdpSocket>>, client: std::net::IpAddr) -> UdpSessionRouter {
         let cfg = {
             let lock = self.outbound_cfg.read().unwrap();
             lock.clone()
         };
-        
-        let mut proxy = None;
-        if let Some(ref c) = cfg {
-            if c.enabled {
-                if c.protocol == "socks5" {
-                    let proxy_addr = format!("{}:{}", c.address, c.port);
-                    match crate::outbound::connect_udp_via_socks5(&proxy_addr, server_udp.clone(), self.bind_ip.as_deref(), &c.username, &c.password).await {
-                        Ok(p) => proxy = Some(Arc::new(p)),
-                        // Warn unconditionally, not only under `debug`. Every UDP
-                        // flow the rules want proxied is now dropped instead of
-                        // sent, so an operator who cannot see this has a session
-                        // where TCP works and UDP silently does not.
-                        Err(e) => tracing::warn!(
-                            "SOCKS5 UDP ASSOCIATE to {proxy_addr} failed: {e}. UDP that the \
-                             outbound rules route through the proxy will be DROPPED (it is not \
-                             sent directly, which would expose this server's address)."
-                        ),
-                    }
-                } else {
-                    tracing::warn!(
-                        "Upstream proxy protocol is '{}', which cannot carry UDP. UDP matching \
-                         a Proxy rule will be DROPPED. Use a socks5 upstream for UDP, or add an \
-                         explicit udp rule with action \"direct\" or \"block\" to make the \
-                         intent explicit.",
-                        c.protocol
-                    );
-                }
-            }
-        }
-        
         UdpSessionRouter {
             direct: server_udp,
             policy: self.policy(),
-            proxy,
+            proxy: tokio::sync::OnceCell::new(),
             cfg,
+            bind_ip: self.bind_ip.clone(),
             debug: self.debug,
             ip_names: self.ip_names.clone(),
             client,
         }
     }
-    
+
     /// Unified DNS Routing and Resolution (AdBlock / Custom Domains / DoH)
     pub async fn route_dns(&self, client_ip: std::net::IpAddr, payload: &[u8]) -> Option<Vec<u8>> {
         let answer = self.dns_server.handle(payload, client_ip).await;
@@ -258,18 +245,120 @@ impl Router {
     }
 }
 
+
+/// A wildcard UDP socket on `bind_ip` (else on any address of the family of
+/// `like`, or IPv6 first when that is not given).
+pub async fn bind_wildcard_udp(bind_ip: Option<&str>, like: Option<std::net::IpAddr>) -> std::io::Result<tokio::net::UdpSocket> {
+    if let Some(ip) = bind_ip {
+        return tokio::net::UdpSocket::bind(format!("{ip}:0")).await;
+    }
+    match like {
+        Some(std::net::IpAddr::V4(_)) => tokio::net::UdpSocket::bind("0.0.0.0:0").await,
+        Some(std::net::IpAddr::V6(_)) => tokio::net::UdpSocket::bind("[::]:0").await,
+        None => match tokio::net::UdpSocket::bind("[::]:0").await {
+            Ok(s) => Ok(s),
+            Err(_) => tokio::net::UdpSocket::bind("0.0.0.0:0").await,
+        },
+    }
+}
+
+/// Where a datagram of an association goes out.
+pub enum UdpEgress {
+    /// Through the outbound proxy (the rules say so, and its association is up).
+    Proxy(Arc<crate::outbound::UdpProxySocket>),
+    /// Straight from this server to this address (checked by the policy).
+    Direct(std::net::SocketAddr),
+}
+
 pub struct UdpSessionRouter {
-    direct: Arc<tokio::net::UdpSocket>,
+    /// The association's own socket; none for a lazy session.
+    direct: Option<Arc<tokio::net::UdpSocket>>,
     policy: TargetPolicy,
-    proxy: Option<Arc<crate::outbound::UdpProxySocket>>,
+    /// Set up by the first datagram that needs the proxy: `None` inside is a
+    /// failed (or impossible) setup, which is not retried within the session.
+    proxy: tokio::sync::OnceCell<Option<Arc<crate::outbound::UdpProxySocket>>>,
     cfg: Option<OutboundConfig>,
+    bind_ip: Option<String>,
     debug: bool,
     ip_names: Arc<crate::ip_names::IpNames>,
     client: std::net::IpAddr,
 }
 
 impl UdpSessionRouter {
+    /// The SOCKS5 UDP ASSOCIATE with the outbound proxy. With `shared` it uses
+    /// that socket as it is; without, it makes a socket for the proxy alone
+    /// and connects it to the relay address the proxy names, so the kernel
+    /// shows it as established and takes datagrams from the relay only.
+    async fn connect_proxy(&self, shared: Option<Arc<tokio::net::UdpSocket>>) -> Option<Arc<crate::outbound::UdpProxySocket>> {
+        let c = self.cfg.as_ref().filter(|c| c.enabled)?;
+        if c.protocol != "socks5" {
+            tracing::warn!(
+                "Upstream proxy protocol is '{}', which cannot carry UDP. UDP matching \
+                 a Proxy rule will be DROPPED. Use a socks5 upstream for UDP, or add an \
+                 explicit udp rule with action \"direct\" or \"block\" to make the \
+                 intent explicit.",
+                c.protocol
+            );
+            return None;
+        }
+        let proxy_addr = format!("{}:{}", c.address, c.port);
+        let own = shared.is_none();
+        let sock = match shared {
+            Some(s) => s,
+            None => {
+                let like = tokio::net::lookup_host(&proxy_addr).await.ok().and_then(|mut a| a.next()).map(|a| a.ip());
+                match bind_wildcard_udp(self.bind_ip.as_deref(), like).await {
+                    Ok(s) => Arc::new(s),
+                    Err(e) => {
+                        tracing::warn!("SOCKS5 UDP ASSOCIATE to {proxy_addr} failed: no UDP socket: {e}. UDP that the outbound rules route through the proxy will be DROPPED.");
+                        return None;
+                    }
+                }
+            }
+        };
+        match crate::outbound::connect_udp_via_socks5(&proxy_addr, sock.clone(), self.bind_ip.as_deref(), &c.username, &c.password).await {
+            Ok(p) => {
+                if own {
+                    if let crate::outbound::UdpProxySocket::Socks5 { proxy_bnd_addr, .. } = &p {
+                        // Best effort: a relay that answers from another
+                        // address than it announced still works unconnected.
+                        if !proxy_bnd_addr.ip().is_unspecified() {
+                            if let Err(e) = sock.connect(*proxy_bnd_addr).await {
+                                tracing::debug!("UDP socket of the SOCKS5 association not connected to {proxy_bnd_addr}: {e}");
+                            }
+                        }
+                    }
+                }
+                Some(Arc::new(p))
+            }
+            // Warn unconditionally, not only under `debug`. Every UDP
+            // flow the rules want proxied is now dropped instead of
+            // sent, so an operator who cannot see this has a session
+            // where TCP works and UDP silently does not.
+            Err(e) => {
+                tracing::warn!(
+                    "SOCKS5 UDP ASSOCIATE to {proxy_addr} failed: {e}. UDP that the \
+                     outbound rules route through the proxy will be DROPPED (it is not \
+                     sent directly, which would expose this server's address)."
+                );
+                None
+            }
+        }
+    }
+
     pub async fn send_to(&self, data: &[u8], target: &str) -> Result<usize> {
+        match self.plan(target).await? {
+            UdpEgress::Proxy(p) => p.send_to(data, target).await,
+            UdpEgress::Direct(addr) => match &self.direct {
+                Some(sock) => sock.send_to(data, addr).await.map_err(Into::into),
+                None => Err(anyhow::anyhow!("{target}: this association has no socket of its own")),
+            },
+        }
+    }
+
+    /// Which way a datagram to `target` goes out, or why it is dropped. A
+    /// datagram for the proxy sets its association up first, once.
+    pub async fn plan(&self, target: &str) -> Result<UdpEgress> {
         if target.rsplit_once(':').is_some_and(|(h, _)| crate::overnet::is_ov(h)) {
             return Err(anyhow::anyhow!("{target}: overnet carries TCP only"));
         }
@@ -286,8 +375,9 @@ impl UdpSessionRouter {
                     return Err(anyhow::anyhow!("blocked by outbound udp rule: {}", target));
                 }
                 if action == crate::outbound::OutboundAction::Proxy {
-                    return match &self.proxy {
-                        Some(p) => p.send_to(data, target).await,
+                    let proxy = self.proxy.get_or_init(|| self.connect_proxy(None)).await.clone();
+                    return match proxy {
+                        Some(p) => Ok(UdpEgress::Proxy(p)),
                         // FAIL CLOSED. This used to fall through to the direct
                         // socket, so whenever the UDP proxy was unavailable —
                         // the SOCKS5 UDP ASSOCIATE failed, or the upstream is an
@@ -327,13 +417,16 @@ impl UdpSessionRouter {
             }
         };
         self.policy.check(addr)?;
-        self.direct.send_to(data, addr).await.map_err(Into::into)
+        Ok(UdpEgress::Direct(addr))
     }
 
+    /// The proxy's association, if one is up (none before the first datagram
+    /// that goes to the proxy).
     pub fn get_proxy_sock(&self) -> Option<Arc<crate::outbound::UdpProxySocket>> {
-        self.proxy.clone()
+        self.proxy.get().and_then(|p| p.clone())
     }
 }
+
 
 
 #[cfg(test)]
@@ -444,10 +537,11 @@ mod tests {
         let names = Arc::new(crate::ip_names::IpNames::default());
         names.remember(me, "198.51.100.7".parse().unwrap(), "www.youtube.com");
         let r = UdpSessionRouter {
-            direct: server_udp,
+            direct: Some(server_udp),
             policy: TargetPolicy::public_only(),
-            proxy: Some(Arc::new(proxy)),
+            proxy: tokio::sync::OnceCell::new_with(Some(Some(Arc::new(proxy)))),
             cfg: Some(warp_for_google(1)),
+            bind_ip: None,
             debug: false,
             ip_names: names,
             client: me,

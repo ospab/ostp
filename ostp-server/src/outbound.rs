@@ -487,7 +487,13 @@ impl UdpProxySocket {
                 req.extend_from_slice(&port.to_be_bytes());
                 req.extend_from_slice(data);
                 
-                udp_sock.send_to(&req, proxy_bnd_addr).await.map_err(Into::into)
+                // A socket made for this association alone is connected to
+                // the relay (`send_to` an address is refused on some systems).
+                if udp_sock.peer_addr().is_ok() {
+                    udp_sock.send(&req).await.map_err(Into::into)
+                } else {
+                    udp_sock.send_to(&req, proxy_bnd_addr).await.map_err(Into::into)
+                }
             }
         }
     }

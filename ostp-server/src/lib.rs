@@ -27,6 +27,7 @@ pub mod transport;
 pub mod tls;
 pub mod relay_node;
 mod relay;
+mod udp_assoc;
 mod signal;
 pub mod dns;
 pub mod router;
