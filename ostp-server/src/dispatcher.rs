@@ -2503,9 +2503,9 @@ mod shard_tests {
     }
 
     /// A v6 client with session id `sid` and its first datagram.
-    fn client(sid: u32, server_public: [u8; 32]) -> (ProtocolMachine, Bytes) {
+    fn client(sid: u32, server_public: [u8; 32], skew: u64) -> (ProtocolMachine, Bytes) {
         let v6 = ostp_core::crypto::derive_v6_secrets(KEY.as_bytes());
-        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + skew;
         let mut payload = ts.to_be_bytes().to_vec();
         payload.extend_from_slice(&sid.to_be_bytes());
         payload.extend_from_slice(KEY.as_bytes());
@@ -2525,14 +2525,18 @@ mod shard_tests {
         (c, msg1)
     }
 
-    fn connect(d: &mut Dispatcher, sid: u32, public: [u8; 32], from: SocketAddr) -> ProtocolMachine {
-        let (mut c, msg1) = client(sid, public);
+    fn connect_skewed(d: &mut Dispatcher, sid: u32, public: [u8; 32], from: SocketAddr, skew: u64) -> ProtocolMachine {
+        let (mut c, msg1) = client(sid, public, skew);
         let reply = match d.on_datagram(from, msg1).unwrap() {
             DispatchOutcome::Accepted { mut responses, .. } => responses.remove(0),
             _ => panic!("handshake not accepted"),
         };
         c.on_event(OstpEvent::Inbound(reply)).unwrap();
         c
+    }
+
+    fn connect(d: &mut Dispatcher, sid: u32, public: [u8; 32], from: SocketAddr) -> ProtocolMachine {
+        connect_skewed(d, sid, public, from, 0)
     }
 
     fn say(c: &mut ProtocolMachine, data: &'static [u8]) -> Bytes {
@@ -2607,7 +2611,7 @@ mod shard_tests {
     #[test]
     fn a_handshake_is_accepted_once_across_shards() {
         let (mut d0, mut d1, _shared, public, _rx0, mut rx1) = two_shards();
-        let (_c, msg1) = client(31, public);
+        let (_c, msg1) = client(31, public, 0);
         let from = addr("203.0.113.1:4000");
         assert!(matches!(d0.on_datagram(from, msg1.clone()).unwrap(), DispatchOutcome::Accepted { .. }));
         // The same datagram at the other shard: no second session; the reply
@@ -2629,7 +2633,7 @@ mod shard_tests {
         }
         // The same client reconnects with id 42 through shard 0; the old 42
         // lives on shard 1, which is told to drop it.
-        connect(&mut d0, 42, public, addr("203.0.113.3:4000"));
+        connect_skewed(&mut d0, 42, public, addr("203.0.113.3:4000"), 1);
         let mut told = false;
         while let Ok(msg) = rx1.try_recv() {
             match msg {
