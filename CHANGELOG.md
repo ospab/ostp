@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+## [0.5.1-beta.1] - 2026-12-02
+
 ### Security
 - A repeated first handshake message no longer reveals the server. To spare a client whose reply was lost a second session, the server kept its reply for 300 s and sent it to whoever repeated the handshake, from any address. A censor that copied a client's first datagram could send it from its own address within those 5 minutes and get an answer: confirmation that an OSTP server listens there. The reply now goes only to the address the handshake first came from; from anywhere else the server stays silent, as for anything it cannot verify. A client whose NAT mapping changed in the middle of a handshake makes a new one. No change on the wire. Test: the repeat from the same address gets the same reply, from another address nothing.
 

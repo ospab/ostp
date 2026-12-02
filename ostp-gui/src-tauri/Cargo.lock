@@ -3374,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "ostp-client"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3409,7 +3409,7 @@ dependencies = [
 
 [[package]]
 name = "ostp-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3433,7 +3433,7 @@ dependencies = [
 
 [[package]]
 name = "ostp-gui"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3458,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "ostp-ssh"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3473,7 +3473,7 @@ dependencies = [
 
 [[package]]
 name = "ostp-tun"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "libc",
