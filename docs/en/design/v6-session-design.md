@@ -1,6 +1,10 @@
 # Protocol v6: the session layer
 
-Status: stage 1 is implemented in `ostp-core` (frame header v2, per-stream delivery, unsequenced datagrams, reset for `lost`, stream id rules). Stage 2 is implemented in the server and the client (see "How stage 2 does it" below): stream ids, release of finished streams, UDP as datagrams, stream resets, the `Fin` half-close and mandatory flow control, in v6 sessions only. Stage 3, the session `Close` with a reason, is implemented in the core, the server, the client and the apps (see "How stage 3 does it" below). It continues [v6-design.md](v6-design.md), which fixes the handshake; this page covers what happens after it: how frames are ordered, how streams and the session end, and what the header looks like. All three stages are in 0.5.0; the wire format is in [specification.md](specification.md), and "Differences from the plan" at the end lists what turned out otherwise than first written. 0.4.x stays on version 5.
+Applies to OSTP 0.5.0.
+
+Design notes, kept as the history of the decisions. What is implemented is described in the other pages and in the [specification](../specification.md).
+
+Status: stage 1 is implemented in `ostp-core` (frame header v2, per-stream delivery, unsequenced datagrams, reset for `lost`, stream id rules). Stage 2 is implemented in the server and the client (see "How stage 2 does it" below): stream ids, release of finished streams, UDP as datagrams, stream resets, the `Fin` half-close and mandatory flow control, in v6 sessions only. Stage 3, the session `Close` with a reason, is implemented in the core, the server, the client and the apps (see "How stage 3 does it" below). It continues [v6-design.md](v6-design.md), which fixes the handshake; this page covers what happens after it: how frames are ordered, how streams and the session end, and what the header looks like. All three stages are in 0.5.0; the wire format is in [specification.md](../specification.md), and "Differences from the plan" at the end lists what turned out otherwise than first written. 0.4.x stays on version 5.
 
 ## What is wrong in 0.4.x (version 5)
 
@@ -133,8 +137,8 @@ The client stops, shows the reason and does not retry by itself. This does not w
 
 ## Differences from the plan
 - A frame that authenticates but cannot be read (a newer peer's kind, a malformed field) is recorded, acknowledged and ignored in v6. Refusing it was the first idea and it stalls the session: the hole at its nonce is resent into for minutes.
-- Timer loss counts as a congestion signal on UDP, and a reliable carrier (TCP, TLS) resends only after 5 s or after a move; the plan treated both carriers alike. See [specification.md](specification.md) §9.1.
-- The `KeepAlive` frame kind also carries the path MTU probe, and an `Abandon` with reason 0 closes the hole of a lost probe or datagram (automatic MTU, [specification.md](specification.md) §9.8). Not in the plan.
+- Timer loss counts as a congestion signal on UDP, and a reliable carrier (TCP, TLS) resends only after 5 s or after a move; the plan treated both carriers alike. See [specification.md](../specification.md) §9.1.
+- The `KeepAlive` frame kind also carries the path MTU probe, and an `Abandon` with reason 0 closes the hole of a lost probe or datagram (automatic MTU, [specification.md](../specification.md) §9.8). Not in the plan.
 - A stall detector resends the oldest frame at once when data is in flight and no ACK moves for `max(4×SRTT, 1 s)` (§9.9). Not in the plan.
 - `Features` is still sent in v6, only to negotiate server information (bit 2); flow control needs no bit.
 - Reason 1 of the session `Close` is never sent by the server (stage 3). Reason 6, key expired, was added after the first table.

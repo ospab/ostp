@@ -1,5 +1,7 @@
 # Архитектура
 
+Относится к OSTP 0.5.0.
+
 OSTP (Ospab Stealth Transport Protocol) — зашифрованный туннель, написанный на Rust поверх Tokio. На этой странице показано, как крейты связаны между собой и как кадрируется пакет.
 
 ## Крейты
@@ -14,7 +16,7 @@ OSTP (Ospab Stealth Transport Protocol) — зашифрованный тунн�
 8. **ostp-ssh**: SSH-клиент, которым оба приложения ставят OSTP на сервер и управляют им: вход по паролю или ключу, запомненный ключ хоста, команды от root, локальный проброс порта к веб-панели и список сохранённых серверов с запечатанными секретами (см. [`integrations.md`](integrations.md)).
 9. **ostp**: единый CLI-бинарник — запускает движок в режиме сервера, клиента или relay, а также хостит подкоманды `setup`/`init`/`key`/`links`/`connect`/`migrate`/`update`/`cert`/`sub`/`panel`/`dns`/`manage`/`changelog` (см. [`client.md`](client.md) / [`server.md`](server.md)).
 
-10. **ostp-warp**: Cloudflare WARP как необязательный выход сервера: WireGuard-клиент в пользовательском пространстве со своим стеком TCP/UDP, доступный через локальный SOCKS5-прокси, на который указывает секция `outbound` сервера (см. [`warp-design.md`](warp-design.md)).
+10. **ostp-warp**: Cloudflare WARP как необязательный выход сервера: WireGuard-клиент в пользовательском пространстве со своим стеком TCP/UDP, доступный через локальный SOCKS5-прокси, на который указывает секция `outbound` сервера (см. [`warp-design.md`](design/warp-design.md)).
 
 `third_party/netstack-smoltcp` это встроенный в репозиторий стек TCP/IP в пользовательском пространстве, который использует режим TUN клиента (копия крейта с `TcpStream::abort`). `ostp-gui/src-tauri` это отдельный рабочий набор Cargo, а `ostp-brain`, `ostp-prober` и `ostp-lab` исключены из рабочего набора (см. корневой `Cargo.toml`).
 
@@ -54,7 +56,7 @@ OSTP (Ospab Stealth Transport Protocol) — зашифрованный тунн�
 
 ## Протокол v6 на проводе (0.5.0)
 
-Профиль с публичным ключом сервера (`pk`) говорит по v6; без него по v5, описанному выше, и сервер продолжает отвечать на него, пока включён `accept_v5`. Оба есть в коде. Полные раскладки: [`specification.md`](specification.md), замысел: [`v6-design.md`](v6-design.md), [`v6-session-design.md`](v6-session-design.md).
+Профиль с публичным ключом сервера (`pk`) говорит по v6; без него по v5, описанному выше, и сервер продолжает отвечать на него, пока включён `accept_v5`. Оба есть в коде. Полные раскладки: [`specification.md`](specification.md), замысел: [`v6-design.md`](design/v6-design.md), [`v6-session-design.md`](design/v6-session-design.md).
 
 - **Рукопожатие.** Noise `NKpsk0` (клиент знает статический ключ сервера). Датаграмма: `[nonce:12][tag:4][тело, замаскированное ChaCha20]`; тело: `[session_id:4][noise_len:2][сообщение Noise][паддинг]`. От сообщения Noise на проводе не видно ничего, а 4-байтовая метка позволяет серверу со многими ключами найти нужный одним HMAC на ключ.
 - **Заголовок кадра v2**, 16 байт внутри AEAD: `version(1)=2`, `kind(1)`, 2 случайных байта, `stream_id` (u32), `stream_seq` (u32), `payload_len` (u16), `pad_len` (u16). Внешние заголовки данных маскируются как в v5 (см. [`obfuscation.md`](obfuscation.md)).

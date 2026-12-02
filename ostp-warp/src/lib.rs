@@ -4,7 +4,7 @@
 //! user space inside the server process: no tun device, no routes, no root.
 //! The only way to use them is a local SOCKS5 proxy (TCP `CONNECT`, UDP
 //! `ASSOCIATE`) on a loopback port; the server's `outbound` section points
-//! there. See `docs/en/warp-design.md`.
+//! there. See `docs/en/design/warp-design.md`.
 
 pub mod api;
 pub mod config;

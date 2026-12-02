@@ -1,5 +1,7 @@
 # Integrations
 
+Applies to OSTP 0.5.0.
+
 `ostp-core` does no I/O of its own. Each host application links it and supplies the sockets, the TUN adapter and the interface, as described below.
 
 ## Android: Flutter app and JNI

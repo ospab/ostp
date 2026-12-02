@@ -258,129 +258,6 @@ fn linux_autostart_path() -> Option<PathBuf> {
     Some(base.join("autostart").join("ostp.desktop"))
 }
 
-/// Checks if the app is currently in Windows startup.
-#[tauri::command]
-fn get_autostart() -> bool {
-    #[cfg(target_os = "windows")]
-    {
-        let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-        let out = quiet_command("reg")
-            .args(["query", key, "/v", "OSTP"])
-            .output();
-        if let Ok(o) = out {
-            return o.status.success();
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if let Some(path) = linux_autostart_path() {
-            return path.exists();
-        }
-    }
-    false
-}
-
-/// Returns a sorted, deduplicated list of currently running process names.
-#[tauri::command]
-fn list_running_processes() -> Vec<String> {
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(out) = quiet_command("tasklist")
-            .args(["/FO", "CSV", "/NH"])
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            for line in text.lines() {
-                // CSV format: "chrome.exe","1234","Console","1","123,456 K"
-                let name = line.trim_matches('"').split('"').next().unwrap_or("");
-                if !name.is_empty() && name.ends_with(".exe") {
-                    names.insert(name.to_string());
-                }
-            }
-            return names.into_iter().collect();
-        }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::process::Command;
-        if let Ok(out) = Command::new("ps")
-            .args(["-e", "-o", "comm="])
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            for line in text.lines() {
-                let name = line.trim();
-                if !name.is_empty() {
-                    names.insert(name.to_string());
-                }
-            }
-            return names.into_iter().collect();
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::process::Command;
-        if let Ok(out) = Command::new("ps")
-            .args(["-e", "-o", "comm="])
-            .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            for line in text.lines() {
-                let name = line.trim().split('/').last().unwrap_or("");
-                if !name.is_empty() {
-                    names.insert(name.to_string());
-                }
-            }
-            return names.into_iter().collect();
-        }
-    }
-    vec![]
-}
-
-#[tauri::command]
-async fn get_config() -> Result<String, String> {
-    let path = get_config_path();
-    if !path.exists() {
-        return Ok(r#"{
-  "_comment": "OSTP Client Configuration",
-  "mode": "client",
-  "log_level": "info",
-  
-  "_comment_server": "Address of the remote OSTP server",
-  "server": "127.0.0.1:50000",
-  
-  "_comment_access_key": "Must match one of the access_keys on the server",
-  "access_key": "your-secret-access-key-hex-or-base64",
-  
-  "_comment_socks5_bind": "The local port where the system/browser should connect (HTTP/SOCKS5)",
-  "socks5_bind": "127.0.0.1:1088",
-  
-  "_comment_tun": "Virtual network adapter settings (native OSTP TUN via wintun.dll)",
-  "tun": {
-    "enable": false,
-    "wintun_path": "./wintun.dll",
-    "ipv4_address": "10.1.0.2/24",
-    "dns": "1.1.1.1",
-    "kill_switch": false
-  },
-  
-  "_comment_exclude": "Bypass the tunnel for these domains, IPs and programs (proxy and TUN mode)",
-  "exclude": {
-    "domains": ["localhost", "127.0.0.1"],
-    "ips": [],
-    "processes": []
-  },
-  
-  "debug": false
-}"#.into());
-    }
-    std::fs::read_to_string(&path)
-        .map_err(|e| format!("Failed to read config: {}", e))
-}
-
 /// A real configuration is a few kilobytes; this only stops a runaway paste
 /// from being written to disk and parsed at every connect.
 const MAX_CONFIG_BYTES: usize = 2 * 1024 * 1024;
@@ -1628,7 +1505,7 @@ pub fn run() {
             }
             _ => {}
         })
-        .invoke_handler(tauri::generate_handler![start_tunnel, stop_tunnel, reload_tunnel, get_tunnel_status, get_metrics, get_config, save_config, get_wintun_install_path, set_autostart, get_autostart, list_running_processes, generate_qr, decode_qr, fetch_subscription, get_server_info, request_server_info, run_prober_matrix, run_prober_ttl, run_dpi_battery, app_build_tag, check_updates, install_update, servers::servers_list, servers::server_add, servers::server_rename, servers::server_remove, servers::server_probe, servers::server_install, servers::server_manage, servers::server_action, servers::server_open_panel])
+        .invoke_handler(tauri::generate_handler![start_tunnel, stop_tunnel, reload_tunnel, get_tunnel_status, get_metrics, save_config, get_wintun_install_path, set_autostart, generate_qr, decode_qr, fetch_subscription, get_server_info, request_server_info, run_prober_matrix, run_prober_ttl, run_dpi_battery, app_build_tag, check_updates, install_update, servers::servers_list, servers::server_add, servers::server_rename, servers::server_remove, servers::server_probe, servers::server_install, servers::server_manage, servers::server_action, servers::server_open_panel])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

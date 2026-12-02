@@ -1,5 +1,7 @@
 # Server
 
+Applies to OSTP 0.5.0.
+
 The server accepts OSTP sessions over UDP and UoT/TCP, decrypts them and forwards the traffic to its destinations. Next to the tunnel it can run a management API with a web panel, a filtering DNS resolver and a decoy listener.
 
 ## Dispatcher

@@ -1,6 +1,10 @@
 # Cloudflare WARP as the server's exit: design
 
-Status: implemented (crate `ostp-warp`, command `ostp warp`, user documentation in [server.md](server.md#cloudflare-warp-as-the-exit-ostp-warp)); the parts that need a real Cloudflare device are not yet tested live, see "How it is checked". Decisions of 2026-11-12 are marked. Where the code differs from the plan it is said under "Differences from the plan".
+Applies to OSTP 0.5.0.
+
+Design notes, kept as the history of the decisions. What is implemented is described in the other pages and in the [specification](../specification.md).
+
+Status: implemented (crate `ostp-warp`, command `ostp warp`, user documentation in [server.md](../server.md#cloudflare-warp-as-the-exit-ostp-warp)); the parts that need a real Cloudflare device are not yet tested live, see "How it is checked". Decisions of 2026-11-12 are marked. Where the code differs from the plan it is said under "Differences from the plan".
 
 ## Why
 

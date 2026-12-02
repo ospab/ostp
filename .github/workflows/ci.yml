@@ -51,8 +51,6 @@ jobs:
           restore-keys: |
             ci-test-
             cargo-check-
-      - name: Dummy dist for rust-embed
-        run: mkdir -p ostp-control/dist && touch ostp-control/dist/index.html
       # Unit and end-to-end tests (v6 wire, roaming) of the core, client, server and CLI;
       # the Android JNI bridge is built for the host and its exports are checked against Kotlin.
       - name: cargo test
@@ -106,9 +104,6 @@ jobs:
             target/
           key: ci-win-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: ci-win-
-      - name: Dummy dist for rust-embed
-        shell: bash
-        run: mkdir -p ostp-control/dist && touch ostp-control/dist/index.html
       - name: cargo test
         run: cargo test -p ostp-core -p ostp-client -p ostp-server -p ostp -p ostp-tun
       # The desktop app's backend and its privileged helper are built only by

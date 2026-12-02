@@ -1,5 +1,7 @@
 # Client
 
+Applies to OSTP 0.5.0.
+
 The client takes your applications' traffic, sends it through an encrypted session to the OSTP server and keeps that session alive. It runs as a background process or service (`ostp`, the desktop app, the Android app).
 
 ## Config file
@@ -42,7 +44,7 @@ A profile with `server_pk` speaks protocol v6: the handshake is Noise `NKpsk0`, 
 
 ## Carriers
 
-OSTP is the transport protocol. What lies under it (UDP, or TCP with optional TLS and an HTTP upgrade) is the *carrier* (see [carriers-design.md](carriers-design.md)). The `carrier` section of the config chooses it, with `mode`:
+OSTP is the transport protocol. What lies under it (UDP, or TCP with optional TLS and an HTTP upgrade) is the *carrier* (see [carriers-design.md](design/carriers-design.md)). The `carrier` section of the config chooses it, with `mode`:
 
 ```json
 "carrier": { "mode": "uot", "tls": true, "tls_sni": "vpn.example.com" }
