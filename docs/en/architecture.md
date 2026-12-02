@@ -18,7 +18,7 @@ OSTP (Ospab Stealth Transport Protocol) is an encrypted tunnel written in Rust o
 
 10. **ostp-warp**: Cloudflare WARP as an optional exit of the server: a user-space WireGuard client with a TCP/UDP stack, reached through a local SOCKS5 proxy that the server's `outbound` section points at (see [`warp-design.md`](design/warp-design.md)).
 
-`third_party/netstack-smoltcp` is the vendored user-space TCP/IP stack the client's TUN mode uses (a copy of the crate with `TcpStream::abort`). `ostp-gui/src-tauri` is a separate Cargo workspace, and `ostp-brain`, `ostp-prober` and `ostp-lab` are excluded from the workspace (see the root `Cargo.toml`).
+`third_party/netstack-smoltcp` is the vendored user-space TCP/IP stack the client's TUN mode uses (a copy of the crate with `TcpStream::abort`). `ostp-gui/src-tauri` is a separate Cargo workspace, and `ostp-prober` and `ostp-lab` are excluded from the workspace (see the root `Cargo.toml`).
 
 Inside `ostp-core` besides the state machine: the v6 handshake (`crypto/handshake_v6.rs`), v6 frames (`framing/frame.rs`), stream ids (`streams.rs`), path MTU discovery (`pmtu.rs`), stall detection (`stall.rs`), the congestion controller (`congestion.rs`), key expiry and server key helpers (`access_keys.rs`, `server_key.rs`), share links and subscription documents (`share_link.rs`, `subscription.rs`) and log privacy (`logpriv.rs`).
 
