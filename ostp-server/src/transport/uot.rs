@@ -42,7 +42,7 @@ pub async fn handle_tcp_connection<S>(
     stream: S,
     peer_addr: SocketAddr,
     tcp_map: Arc<RwLock<HashMap<SocketAddr, mpsc::Sender<Bytes>>>>,
-    udp_tx: mpsc::Sender<(Bytes, SocketAddr)>,
+    udp_tx: impl Into<crate::shards::Inbound>,
     unauth: Option<UnauthGuard>,
 ) -> Result<()>
 where
@@ -55,7 +55,7 @@ async fn handle_tcp_connection_with_idle<S>(
     stream: S,
     peer_addr: SocketAddr,
     tcp_map: Arc<RwLock<HashMap<SocketAddr, mpsc::Sender<Bytes>>>>,
-    udp_tx: mpsc::Sender<(Bytes, SocketAddr)>,
+    udp_tx: impl Into<crate::shards::Inbound>,
     unauth: Option<UnauthGuard>,
     idle: Duration,
     auth_timeout: Duration,
@@ -71,7 +71,7 @@ async fn handle_tcp_connection_with_timeouts<S>(
     stream: S,
     peer_addr: SocketAddr,
     tcp_map: Arc<RwLock<HashMap<SocketAddr, mpsc::Sender<Bytes>>>>,
-    udp_tx: mpsc::Sender<(Bytes, SocketAddr)>,
+    udp_tx: impl Into<crate::shards::Inbound>,
     unauth: Option<UnauthGuard>,
     idle: Duration,
     auth_timeout: Duration,
@@ -81,6 +81,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     crate::logs::uot_connected(peer_addr);
+    let udp_tx: crate::shards::Inbound = udp_tx.into();
 
     // Register this connection in the map
     let (tx, mut rx) = mpsc::channel::<Bytes>(16384);

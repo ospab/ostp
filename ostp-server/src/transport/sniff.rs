@@ -69,7 +69,8 @@ pub struct SniffCtx {
     pub limiter: Arc<ConnLimiter>,
     pub pending: Arc<Semaphore>,
     pub tcp_map: TcpMap,
-    pub udp_tx: mpsc::Sender<(Bytes, SocketAddr)>,
+    /// Where received datagrams go (the shard of their session).
+    pub udp_tx: crate::shards::Inbound,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -574,7 +575,7 @@ mod tests {
                 limiter: Arc::new(ConnLimiter::new()),
                 pending: Arc::new(Semaphore::new(MAX_PENDING)),
                 tcp_map: Arc::new(RwLock::new(HashMap::new())),
-                udp_tx,
+                udp_tx: udp_tx.into(),
             }),
             udp_rx,
         )
@@ -740,7 +741,7 @@ mod tls_tests {
                 limiter: Arc::new(ConnLimiter::new()),
                 pending: Arc::new(Semaphore::new(MAX_PENDING)),
                 tcp_map: Arc::new(RwLock::new(HashMap::new())),
-                udp_tx,
+                udp_tx: udp_tx.into(),
             }),
             udp_rx,
         )
@@ -817,7 +818,7 @@ mod tls_tests {
             limiter: Arc::new(ConnLimiter::new()),
             pending: Arc::new(Semaphore::new(MAX_PENDING)),
             tcp_map: Arc::new(RwLock::new(HashMap::new())),
-            udp_tx,
+            udp_tx: udp_tx.into(),
         });
 
         let mut tls = connect(ctx.clone(), connector, "vpn.example.test").await.unwrap();
