@@ -1,7 +1,9 @@
 name: Load test
 
-# Measures delay and throughput over an emulated 100 Mbit/s path (see
-# scripts/bench/loadtest.py). Runs on pushes to bench/** branches only.
+# Measures delay and throughput over an emulated 100 Mbit/s path, and the
+# server's ceiling over a 1 Gbit/s one with perf samples of where its time goes
+# (see scripts/bench/loadtest.py). Runs on pushes to bench/** branches only.
+# BENCH_SUITE below picks the runs: base, gbit or all.
 on:
   push:
     branches: ['bench/**']
@@ -9,7 +11,9 @@ on:
 jobs:
   loadtest:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      BENCH_SUITE: all
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -28,7 +32,9 @@ jobs:
       - name: Load test
         run: |
           sudo modprobe sch_netem || sudo apt-get install -y linux-modules-extra-$(uname -r)
-          sudo python3 scripts/bench/loadtest.py target/release/ostp 60 | tee result.txt
+          sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y linux-tools-common linux-tools-$(uname -r) >/dev/null 2>&1 || echo "perf not available"
+          sudo sysctl -qw kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 || true
+          sudo PERF=1 python3 scripts/bench/loadtest.py target/release/ostp 60 $BENCH_SUITE | tee result.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
