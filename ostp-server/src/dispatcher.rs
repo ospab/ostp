@@ -804,7 +804,14 @@ impl Dispatcher {
                 // gives them nothing. Kept as long as the replay cache keeps
                 // the handshake.
                 let cached = self.shared.replay.lock().unwrap_or_else(|e| e.into_inner()).hs_replies.get(&hash).map(|(_, r, first_from)| (r.clone(), *first_from));
-                if let Some(reply) = cached {
+                if let Some((reply, first_from)) = cached {
+                    // The reply goes only to the address the handshake first
+                    // came from; from anywhere else it is a replay: silence
+                    // (a reply would tell a censor that replayed a captured
+                    // handshake that an OSTP server listens here).
+                    if first_from != peer {
+                        return Ok(DispatchOutcome::Junk);
+                    }
                     return Ok(DispatchOutcome::Accepted {
                         responses: vec![reply],
                         app_payloads: Vec::new(),
@@ -1903,7 +1910,7 @@ mod roaming_tests {
     /// reply comes back, the session is not created twice, and the reply
     /// still completes the client's handshake.
     #[test]
-    fn a_repeated_v6_handshake_gets_the_same_reply() {
+    fn a_repeated_v6_handshake_gets_the_same_reply_only_from_its_address() {
         let (private, public) = ostp_core::crypto::noise::generate_server_key();
         let mut dispatcher = new_dispatcher();
         dispatcher.set_wire_versions(Some(private), false);
@@ -1913,16 +1920,11 @@ mod roaming_tests {
         let again = accepted_reply(dispatcher.on_datagram(home, msg1.clone()).unwrap()).expect("answered again");
         assert_eq!(first, again);
         assert_eq!(dispatcher.active_sessions(), 1);
-        // From another address too (the client's NAT mapping changed): the
-        // answer goes there, the session stays where it was.
+        // From another address it is a replay (a censor copied the client's
+        // first datagram to see whether a server answers here): silence. A
+        // client whose NAT mapping changed mid-handshake makes a new one.
         let elsewhere = addr("198.51.100.9:5000");
-        match dispatcher.on_datagram(elsewhere, msg1).unwrap() {
-            DispatchOutcome::Accepted { responses, peer_addr, .. } => {
-                assert_eq!(responses, vec![first.clone()]);
-                assert_eq!(peer_addr, elsewhere);
-            }
-            _ => panic!("no answer to the repeated handshake"),
-        }
+        assert!(matches!(dispatcher.on_datagram(elsewhere, msg1).unwrap(), DispatchOutcome::Junk));
         assert_eq!(dispatcher.active_sessions(), 1);
         client.on_event(OstpEvent::Inbound(again)).unwrap();
         assert_eq!(client.state(), OstpState::Established);
