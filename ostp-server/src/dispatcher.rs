@@ -2452,3 +2452,203 @@ mod roaming_tests {
         assert_eq!(live_sessions(&dispatcher), 0);
     }
 }
+
+#[cfg(test)]
+mod shard_tests {
+    use super::*;
+    use crate::shards::Control;
+    use ostp_core::NoiseRole;
+    use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+    const KEY: &str = "shard-test-key";
+
+    fn config(role: NoiseRole) -> ProtocolConfig {
+        ProtocolConfig { max_padding: 256, ..ProtocolConfig::with_defaults(role, 1350) }
+    }
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn datagram(action: ProtocolAction) -> Bytes {
+        match action {
+            ProtocolAction::SendDatagram(d) => d,
+            ProtocolAction::Multiple(list) => list
+                .into_iter()
+                .find_map(|a| match a {
+                    ProtocolAction::SendDatagram(d) => Some(d),
+                    _ => None,
+                })
+                .expect("no datagram"),
+            _ => panic!("expected a datagram"),
+        }
+    }
+
+    type Rx = UnboundedReceiver<Control>;
+
+    /// Two shards of one server, with the receiving ends of their control queues.
+    fn two_shards() -> (Dispatcher, Dispatcher, Arc<Shared>, [u8; 32], Rx, Rx) {
+        let (private, public) = ostp_core::crypto::noise::generate_server_key();
+        let meta = crate::api::UserMeta { name: None, limit_bytes: None, max_devices: None, expires_at: None, sub_id: None };
+        let keys = Arc::new(RwLock::new(HashMap::from([(KEY.to_string(), meta)])));
+        let shared = Shared::new(keys, 2);
+        let (tx0, rx0) = unbounded_channel();
+        let (tx1, rx1) = unbounded_channel();
+        shared.set_controls(vec![tx0, tx1]);
+        let mut d0 = Dispatcher::shard(config(NoiseRole::Responder), shared.clone(), 0);
+        d0.set_wire_versions(Some(private), false);
+        let mut d1 = Dispatcher::shard(config(NoiseRole::Responder), shared.clone(), 1);
+        d1.set_wire_versions(Some(private), false);
+        (d0, d1, shared, public, rx0, rx1)
+    }
+
+    /// A v6 client with session id `sid` and its first datagram.
+    fn client(sid: u32, server_public: [u8; 32]) -> (ProtocolMachine, Bytes) {
+        let v6 = ostp_core::crypto::derive_v6_secrets(KEY.as_bytes());
+        let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let mut payload = ts.to_be_bytes().to_vec();
+        payload.extend_from_slice(&sid.to_be_bytes());
+        payload.extend_from_slice(KEY.as_bytes());
+        let mut cfg = config(NoiseRole::Initiator);
+        cfg.session_id = sid;
+        cfg.psk = v6.base.psk;
+        cfg.obfuscation_key = v6.base.obfuscation_key;
+        cfg.handshake_pad_min = v6.base.handshake_pad_min;
+        cfg.handshake_pad_max = v6.base.handshake_pad_max;
+        cfg.handshake_payload = payload;
+        cfg.v6 = Some(ostp_core::protocol::V6Handshake {
+            server: ostp_core::crypto::ServerStatic::Public(server_public),
+            hs: v6.hs,
+        });
+        let mut c = ProtocolMachine::new(cfg).unwrap();
+        let msg1 = datagram(c.on_event(OstpEvent::Start).unwrap());
+        (c, msg1)
+    }
+
+    fn connect(d: &mut Dispatcher, sid: u32, public: [u8; 32], from: SocketAddr) -> ProtocolMachine {
+        let (mut c, msg1) = client(sid, public);
+        let reply = match d.on_datagram(from, msg1).unwrap() {
+            DispatchOutcome::Accepted { mut responses, .. } => responses.remove(0),
+            _ => panic!("handshake not accepted"),
+        };
+        c.on_event(OstpEvent::Inbound(reply)).unwrap();
+        c
+    }
+
+    fn say(c: &mut ProtocolMachine, data: &'static [u8]) -> Bytes {
+        datagram(c.on_event(OstpEvent::Outbound(1, Bytes::from_static(data))).unwrap())
+    }
+
+    fn payloads(outcome: DispatchOutcome) -> Vec<Bytes> {
+        match outcome {
+            DispatchOutcome::Accepted { app_payloads, .. } => app_payloads.into_iter().map(|p| p.2).collect(),
+            _ => panic!("datagram not accepted"),
+        }
+    }
+
+    #[test]
+    fn a_new_session_goes_to_the_emptier_shard_and_is_adopted_there() {
+        let (mut d0, mut d1, shared, public, mut rx0, mut rx1) = two_shards();
+        let a = addr("203.0.113.1:4000");
+        let b = addr("203.0.113.2:4000");
+
+        // The first session stays where its handshake arrived (a tie).
+        let mut ca = connect(&mut d0, 11, public, a);
+        assert_eq!(d0.active_sessions(), 1);
+        assert!(rx0.try_recv().is_err() && rx1.try_recv().is_err());
+
+        // The second handshake also reaches shard 0, which gives the session
+        // to shard 1 and points the address there.
+        let mut cb = connect(&mut d0, 12, public, b);
+        assert_eq!(d0.active_sessions(), 1);
+        assert_eq!(shared.routes.shard_for(b), 1);
+        match rx1.try_recv() {
+            Ok(Control::Adopt(adopted)) => d1.adopt(*adopted),
+            _ => panic!("shard 1 was not handed the session"),
+        }
+        assert_eq!(d1.active_sessions(), 1);
+        assert_eq!(shared.active_sessions(), 2);
+
+        // Each session's data is read by its own shard.
+        assert_eq!(payloads(d0.on_datagram(a, say(&mut ca, b"to-zero")).unwrap()), vec![Bytes::from_static(b"to-zero")]);
+        assert_eq!(payloads(d1.on_datagram(b, say(&mut cb, b"to-one")).unwrap()), vec![Bytes::from_static(b"to-one")]);
+    }
+
+    #[test]
+    fn a_session_that_roams_is_found_on_its_shard_through_the_registry() {
+        let (mut d0, mut d1, shared, public, mut rx0, mut rx1) = two_shards();
+        connect(&mut d0, 21, public, addr("203.0.113.1:4000"));
+        let mut cb = connect(&mut d0, 22, public, addr("203.0.113.2:4000"));
+        match rx1.try_recv() {
+            Ok(Control::Adopt(adopted)) => d1.adopt(*adopted),
+            _ => panic!("not adopted"),
+        }
+
+        // The client of session 22 moves; its first datagram from the new
+        // address reaches shard 0, which is not the owner.
+        let moved = addr("198.51.100.9:5555");
+        let packet = say(&mut cb, b"after-the-move");
+        assert!(matches!(d0.on_datagram(moved, packet).unwrap(), DispatchOutcome::Forwarded));
+        let (peer, packet, sid) = match rx1.try_recv() {
+            Ok(Control::Datagram { peer, packet, sid }) => (peer, packet, sid),
+            _ => panic!("the datagram was not passed to the owner"),
+        };
+        assert_eq!((peer, sid), (moved, 22));
+        assert!(rx0.try_recv().is_err());
+
+        // The owner takes it as it would from the session's own address, and
+        // the address is routed to it from then on.
+        assert_eq!(payloads(d1.on_datagram_for(peer, packet, Some(sid)).unwrap()), vec![Bytes::from_static(b"after-the-move")]);
+        assert_eq!(shared.routes.shard_for(moved), 1);
+        let packet = say(&mut cb, b"and-again");
+        assert_eq!(payloads(d1.on_datagram(moved, packet).unwrap()), vec![Bytes::from_static(b"and-again")]);
+    }
+
+    #[test]
+    fn a_handshake_is_accepted_once_across_shards() {
+        let (mut d0, mut d1, _shared, public, _rx0, mut rx1) = two_shards();
+        let (_c, msg1) = client(31, public);
+        let from = addr("203.0.113.1:4000");
+        assert!(matches!(d0.on_datagram(from, msg1.clone()).unwrap(), DispatchOutcome::Accepted { .. }));
+        // The same datagram at the other shard: no second session; the reply
+        // sent again is the first one (a lost reply is resent).
+        let again = d1.on_datagram(from, msg1).unwrap();
+        assert!(matches!(&again, DispatchOutcome::Accepted { responses, .. } if responses.len() == 1));
+        assert!(rx1.try_recv().is_err());
+        assert_eq!(d0.active_sessions() + d1.active_sessions(), 1);
+    }
+
+    #[test]
+    fn an_older_session_of_a_reused_id_on_another_shard_is_dropped() {
+        let (mut d0, mut d1, shared, public, mut rx0, mut rx1) = two_shards();
+        connect(&mut d0, 41, public, addr("203.0.113.1:4000"));
+        connect(&mut d0, 42, public, addr("203.0.113.2:4000"));
+        match rx1.try_recv() {
+            Ok(Control::Adopt(adopted)) => d1.adopt(*adopted),
+            _ => panic!("not adopted"),
+        }
+        // The same client reconnects with id 42 through shard 0; the old 42
+        // lives on shard 1, which is told to drop it.
+        connect(&mut d0, 42, public, addr("203.0.113.3:4000"));
+        let mut told = false;
+        while let Ok(msg) = rx1.try_recv() {
+            match msg {
+                Control::Drop { sid, token, reason } => {
+                    assert_eq!(sid, 42);
+                    d1.drop_if(sid, token, reason);
+                    told = true;
+                }
+                Control::Adopt(adopted) => d1.adopt(*adopted),
+                _ => {}
+            }
+        }
+        while let Ok(msg) = rx0.try_recv() {
+            if let Control::Adopt(adopted) = msg {
+                d0.adopt(*adopted);
+            }
+        }
+        assert!(told, "the old session's shard was not told");
+        assert_eq!(shared.active_sessions(), 2);
+        assert_eq!(d0.active_sessions() + d1.active_sessions(), 2);
+    }
+}
