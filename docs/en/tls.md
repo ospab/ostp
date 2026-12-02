@@ -1,5 +1,7 @@
 # Domains and TLS
 
+Applies to OSTP 0.5.0.
+
 OSTP can be bound to a domain name and reached over real HTTPS on port 443, with a Let's Encrypt certificate that renews itself. This is optional: plain UDP and UoT on the server's own port (50000 by default) keep working exactly as before.
 
 This is not protocol mimicry. The server has a real certificate for a real domain and terminates real TLS, so what an observer sees is an ordinary HTTPS site. The OSTP stream travels inside that TLS unchanged. To an active prober that isn't a client, the domain looks like a web server that returns 404 (or your own site, if a fallback target is configured).

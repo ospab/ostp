@@ -1,6 +1,10 @@
 # Protocol v6: design for 0.5.0
 
-Status: implemented in 0.5.0 (the handshake and the session layer; the first release with it is 0.5.0-alpha.1). Releases of 0.4.x stay on wire version 5. The wire format is in [specification.md](specification.md); this page keeps the reasons behind it, and "Differences from the plan" at the end lists what turned out otherwise than written here.
+Applies to OSTP 0.5.0.
+
+Design notes, kept as the history of the decisions. What is implemented is described in the other pages and in the [specification](../specification.md).
+
+Status: implemented in 0.5.0 (the handshake and the session layer; the first release with it is 0.5.0-alpha.1). Releases of 0.4.x stay on wire version 5. The wire format is in [specification.md](../specification.md); this page keeps the reasons behind it, and "Differences from the plan" at the end lists what turned out otherwise than written here.
 
 Implemented from section 1 (as built):
 - The handshake itself: `Noise NKpsk0`, the masked datagram with a 4-byte tag, the cached reply to a repeated handshake (§1.2 to §1.5); a dispatcher that tries v6 first and v5 behind the switch.
@@ -76,7 +80,7 @@ Carriers (WebSocket first, then QUIC/HTTP3, WebRTC, ICMP), the server's DNS poli
 
 ## 5. How it is checked
 - Pure logic and RFC vectors in unit tests; no tests that only count calls.
-- Handshake and wire tests in `ostp-core` and `ostp/tests/v6_wire.rs` (v6 against v6, v5 and v6 not reading each other, a client refusing a server with another key, a damaged copy not spoiling the clean one, resealed handshakes sharing no bytes). They run on GitHub Actions (see [testing.md](testing.md)).
+- Handshake and wire tests in `ostp-core` and `ostp/tests/v6_wire.rs` (v6 against v6, v5 and v6 not reading each other, a client refusing a server with another key, a damaged copy not spoiling the clean one, resealed handshakes sharing no bytes). They run on GitHub Actions (see [testing.md](../testing.md)).
 - Planned for wirelab (this page does not claim it was run): a 0.4.5 client against a transitional server, the TSPU preset, loss and reordering.
 - A 0.5.0 client with a v6 profile against a v5 server fails with a message that names the two causes, not with a bare timeout (the server stays silent, so the wording is the client's).
 

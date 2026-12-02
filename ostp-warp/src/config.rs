@@ -107,15 +107,6 @@ fn action_is_proxy(a: Option<&str>) -> bool {
     !matches!(a, Some("direct") | Some("block"))
 }
 
-/// Whether any rule (or the default) sends something to the proxy.
-pub fn outbound_has_proxy_rule(outbound: &Value) -> bool {
-    let default_proxy = action_is_proxy(outbound.get("default_action").and_then(Value::as_str));
-    let rule_proxy = outbound
-        .get("rules")
-        .and_then(Value::as_array)
-        .is_some_and(|r| r.iter().any(|x| action_is_proxy(x.get("action").and_then(Value::as_str))));
-    default_proxy || rule_proxy
-}
 
 /// The operator's own `outbound` section with its proxy replaced by WARP's;
 /// rules and `send_from` stay as written. The default action becomes

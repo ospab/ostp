@@ -1,6 +1,6 @@
 # Client configuration
 
-Applies to OSTP 0.5.0
+Applies to OSTP 0.5.0.
 
 This page lists every field of a client's `config.json`. The `ostp` CLI, the apps, and `ostp check` read it; `ostp init client`, `ostp import`, `ostp connect` and `ostp setup` write it. `mode` is `"client"`.
 

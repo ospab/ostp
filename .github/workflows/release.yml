@@ -142,9 +142,6 @@ jobs:
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Create dummy dist for rust-embed
-        run: mkdir -p ostp-control/dist && touch ostp-control/dist/index.html
-
       - name: cargo check
         run: cargo check --workspace
 
@@ -238,23 +235,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
-
-      # -- Frontend Build -----------------------------------------------------
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-      - name: Build Web Panel (skip if no source; use committed dist/)
-        shell: bash
-        run: |
-          mkdir -p ostp-control/dist
-          cd ostp-control
-          if [ -f package.json ]; then
-            npm install && npm run build
-          else
-            echo "ostp-control has no package.json - using committed dist/"
-            [ -f dist/index.html ] || echo '<!doctype html><title>OSTP</title>' > dist/index.html
-          fi
 
       # -- Rust toolchain -----------------------------------------------------
       - name: Setup Rust toolchain

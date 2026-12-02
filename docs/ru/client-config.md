@@ -1,6 +1,6 @@
 # Конфигурация клиента
 
-Относится к OSTP 0.5.0
+Относится к OSTP 0.5.0.
 
 Здесь перечислены все поля `config.json` клиента. Его читает `ostp` CLI, приложения и `ostp check`. `ostp init client`, `ostp import`, `ostp connect`, `ostp setup` пишут. `mode` равно `"client"`.
 

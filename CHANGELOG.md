@@ -8,6 +8,10 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Changed
+- Documentation: one layout for the site that publishes it (docs.ospab.org/ostp): `docs/<lang>/` for the pages, the design notes of v6, WARP and carriers moved to `docs/<lang>/design/` as the history of the decisions, every page starts with the version it applies to, and the index is grouped into reference, guides, how it works, design history and development. The GitHub wiki is no longer part of the repository (it was a submodule); the documentation and the forum are on ospab.org.
+- Development: CI and the release no longer build the dead `ostp-control` panel (the panel is `ostp-server/panel`); three desktop-app commands nothing called (`get_config`, `get_autostart`, `list_running_processes`) and an unused function in `ostp-warp` are removed.
+
 ## [0.5.0] - 2026-11-29
 
 ## [0.5.0-beta.3] - 2026-11-28

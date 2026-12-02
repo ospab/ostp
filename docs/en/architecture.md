@@ -1,5 +1,7 @@
 # Architecture
 
+Applies to OSTP 0.5.0.
+
 OSTP (Ospab Stealth Transport Protocol) is an encrypted tunnel written in Rust on Tokio. This page shows how the crates fit together and how a packet is framed.
 
 ## Crates
@@ -14,7 +16,7 @@ OSTP (Ospab Stealth Transport Protocol) is an encrypted tunnel written in Rust o
 8. **ostp-ssh**: The SSH client both apps use to install OSTP on a server and manage it: password or key sign-in, a pinned host key, commands as root, a local port forward to the web panel, and the saved-servers list with sealed secrets (see [`integrations.md`](integrations.md#your-own-server-from-the-apps)).
 9. **ostp**: The unified CLI binary — runs the engine in server, client, or relay mode, and hosts the `setup`/`init`/`key`/`links`/`connect`/`import`/`migrate`/`update`/`cert`/`sub`/`panel`/`dns`/`overnet`/`manage`/`changelog` subcommands (see [`client.md`](client.md) / [`server.md`](server.md)).
 
-10. **ostp-warp**: Cloudflare WARP as an optional exit of the server: a user-space WireGuard client with a TCP/UDP stack, reached through a local SOCKS5 proxy that the server's `outbound` section points at (see [`warp-design.md`](warp-design.md)).
+10. **ostp-warp**: Cloudflare WARP as an optional exit of the server: a user-space WireGuard client with a TCP/UDP stack, reached through a local SOCKS5 proxy that the server's `outbound` section points at (see [`warp-design.md`](design/warp-design.md)).
 
 `third_party/netstack-smoltcp` is the vendored user-space TCP/IP stack the client's TUN mode uses (a copy of the crate with `TcpStream::abort`). `ostp-gui/src-tauri` is a separate Cargo workspace, and `ostp-brain`, `ostp-prober` and `ostp-lab` are excluded from the workspace (see the root `Cargo.toml`).
 
@@ -54,7 +56,7 @@ A complete inner record (`FramedPacket`) is `[12-byte FrameHeader] + [N-byte Pay
 
 ## Protocol v6 on the wire (0.5.0)
 
-A profile with the server's public key (`pk`) speaks v6; one without it speaks the v5 described above, which a server keeps answering while `accept_v5` is on. Both are in the code. Full layouts: [`specification.md`](specification.md), design: [`v6-design.md`](v6-design.md), [`v6-session-design.md`](v6-session-design.md).
+A profile with the server's public key (`pk`) speaks v6; one without it speaks the v5 described above, which a server keeps answering while `accept_v5` is on. Both are in the code. Full layouts: [`specification.md`](specification.md), design: [`v6-design.md`](design/v6-design.md), [`v6-session-design.md`](design/v6-session-design.md).
 
 - **Handshake.** Noise `NKpsk0` (the client knows the server's static key). The datagram is `[nonce:12][tag:4][ChaCha20-masked body]`; the body is `[session_id:4][noise_len:2][Noise message][padding]`. Nothing of the Noise message is visible, and the 4-byte tag lets a server with many keys find the right one with one HMAC per key.
 - **Frame header v2**, 16 bytes inside the AEAD: `version(1)=2`, `kind(1)`, 2 random bytes, `stream_id` (u32), `stream_seq` (u32), `payload_len` (u16), `pad_len` (u16). Data headers on the outside stay masked as in v5 (see [`obfuscation.md`](obfuscation.md)).

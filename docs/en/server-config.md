@@ -1,6 +1,6 @@
 # Server configuration
 
-Applies to OSTP 0.5.0
+Applies to OSTP 0.5.0.
 
 This page lists every field of the server's `config.json`. The same file is read by the `ostp` daemon, the `ostp manage` commands, the web panel and `ostp check`. OSTP server = the `ostp` binary in server mode.
 

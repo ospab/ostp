@@ -1,6 +1,6 @@
 # OSTP - Ospab Stealth Transport Protocol
 
-[Русский](README.ru.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/ospab/ostp/releases) · [Wiki](https://github.com/ospab/ostp/wiki) · [Contributing](CONTRIBUTING.md)
+[Русский](README.ru.md) · [Documentation](docs/README.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/ospab/ostp/releases) · [Wiki](https://docs.ospab.org/ostp) · [Contributing](CONTRIBUTING.md)
 
 ![GitHub Release](https://img.shields.io/github/v/release/ospab/ostp?style=for-the-badge&color=blue)
 ![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg?style=for-the-badge)
@@ -105,7 +105,7 @@ Details: [Domains and TLS](docs/en/tls.md), [Server](docs/en/server.md), [Client
   before accepting a server key that changed on a subscription refresh.
 
 The handshake is `Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s` in v6 (the client knows the server's key) and `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` in v5,
-with ChaCha20-Poly1305 per packet; see the [specification](docs/en/specification.md) and [Protocol v6](docs/en/v6-design.md).
+with ChaCha20-Poly1305 per packet; see the [specification](docs/en/specification.md) and [Protocol v6](docs/en/design/v6-design.md).
 
 ---
 
@@ -180,7 +180,7 @@ Index: [docs/README.md](docs/README.md). Most used:
 
 - [Client](docs/en/client.md) and [Server](docs/en/server.md)
 - [Domains and TLS](docs/en/tls.md)
-- [Protocol specification](docs/en/specification.md), [Protocol v6](docs/en/v6-design.md), [Obfuscation](docs/en/obfuscation.md), [Architecture](docs/en/architecture.md)
+- [Protocol specification](docs/en/specification.md), [Protocol v6](docs/en/design/v6-design.md), [Obfuscation](docs/en/obfuscation.md), [Architecture](docs/en/architecture.md)
 - [Integrations and the management API](docs/en/integrations.md)
 - [Test protocol](docs/en/testing.md) run before each release
 - [Changelog](CHANGELOG.md)

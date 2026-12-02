@@ -1,6 +1,6 @@
 # Command line: `ostp`
 
-Applies to OSTP 0.5.0
+Applies to OSTP 0.5.0.
 
 `ostp` is the single binary. With no subcommand it runs the config (client or server, or relay). `ostp --version`, `ostp --help`, `ostp <command> --help`.
 

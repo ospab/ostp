@@ -1,5 +1,7 @@
 # Test protocol
 
+Applies to OSTP 0.5.0.
+
 The checklist run before a beta and a stable release. It covers the server, the web panel, the desktop GUI, the Android client and the CLI client.
 
 How to use it:

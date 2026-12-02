@@ -1,5 +1,7 @@
 # OSTP Traffic Obfuscation
 
+Applies to OSTP 0.5.0.
+
 ## Goal
 OpenVPN and WireGuard have recognizable handshakes or fixed headers. OSTP masks every byte from the first one, so that DPI sees nothing but random-looking data. (In a v5 handshake the Noise ephemeral key was visible at a fixed offset; the v6 handshake closes that, see *Protocol v6*.) The limits of that claim are stated below.
 

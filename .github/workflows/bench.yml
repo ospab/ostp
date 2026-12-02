@@ -23,8 +23,6 @@ jobs:
             target/
           key: bench-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: bench-
-      - name: Dummy dist for rust-embed
-        run: mkdir -p ostp-control/dist && touch ostp-control/dist/index.html
       - name: Build
         run: cargo build --release --bin ostp
       - name: Load test
