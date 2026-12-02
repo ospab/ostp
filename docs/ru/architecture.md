@@ -18,7 +18,7 @@ OSTP (Ospab Stealth Transport Protocol) — зашифрованный тунн�
 
 10. **ostp-warp**: Cloudflare WARP как необязательный выход сервера: WireGuard-клиент в пользовательском пространстве со своим стеком TCP/UDP, доступный через локальный SOCKS5-прокси, на который указывает секция `outbound` сервера (см. [`warp-design.md`](design/warp-design.md)).
 
-`third_party/netstack-smoltcp` это встроенный в репозиторий стек TCP/IP в пользовательском пространстве, который использует режим TUN клиента (копия крейта с `TcpStream::abort`). `ostp-gui/src-tauri` это отдельный рабочий набор Cargo, а `ostp-brain`, `ostp-prober` и `ostp-lab` исключены из рабочего набора (см. корневой `Cargo.toml`).
+`third_party/netstack-smoltcp` это встроенный в репозиторий стек TCP/IP в пользовательском пространстве, который использует режим TUN клиента (копия крейта с `TcpStream::abort`). `ostp-gui/src-tauri` это отдельный рабочий набор Cargo, а `ostp-prober` и `ostp-lab` исключены из рабочего набора (см. корневой `Cargo.toml`).
 
 Внутри `ostp-core`, кроме конечного автомата: рукопожатие v6 (`crypto/handshake_v6.rs`), кадры v6 (`framing/frame.rs`), идентификаторы потоков (`streams.rs`), определение MTU пути (`pmtu.rs`), детектор затора (`stall.rs`), контроллер перегрузки (`congestion.rs`), срок действия ключей и вспомогательные функции ключа сервера (`access_keys.rs`, `server_key.rs`), ссылки и документы подписок (`share_link.rs`, `subscription.rs`) и приватность журналов (`logpriv.rs`).
 

@@ -6,7 +6,7 @@ members = [
     "ostp-jni", "ostp",
     "ostpd"
 , "ostp-tun", "ostp-dns", "ostp-ssh", "ostp-warp", "third_party/netstack-smoltcp"]
-exclude = ["ostp-gui/src-tauri", "ostp-brain", "ostp-prober", "ostp-lab"]
+exclude = ["ostp-gui/src-tauri", "ostp-prober", "ostp-lab"]
 resolver = "2"
 
 [workspace.package]
