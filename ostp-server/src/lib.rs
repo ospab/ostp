@@ -36,6 +36,7 @@ pub mod warp;
 pub mod password;
 pub mod target_policy;
 mod admission;
+pub mod shards;
 mod send_gate;
 pub(crate) mod carrier_queue;
 mod subscription;
@@ -229,8 +230,17 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
         ..ProtocolConfig::with_defaults(NoiseRole::Responder, 1350)
     };
 
-    let mut dispatcher = Dispatcher::new(protocol_config, shared_keys.clone());
-    dispatcher.set_wire_versions(wire.server_key, wire.accept_v5);
+    // One packet loop per core, each with its share of the sessions (see
+    // `shards`).
+    let shard_count = shards::shard_count();
+    let shared = dispatcher::Shared::new(shared_keys.clone(), shard_count);
+    let dispatchers: Vec<Dispatcher> = (0..shard_count)
+        .map(|i| {
+            let mut d = Dispatcher::shard(protocol_config.clone(), shared.clone(), i);
+            d.set_wire_versions(wire.server_key, wire.accept_v5);
+            d
+        })
+        .collect();
     // Only the public half is ever used outside the dispatcher (links, logs).
     let server_pk = wire.server_key.as_ref().map(ostp_core::crypto::noise::server_public_key);
     match (&server_pk, wire.accept_v5) {
@@ -244,12 +254,12 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
     let stats_file = config_path.as_ref().and_then(|p| p.parent()).map(|d| d.join(STATS_FILE));
     let process_started = std::time::SystemTime::now();
     if let Some(path) = &stats_file {
-        let restored = restore_user_traffic(path, &dispatcher.user_stats_ref(), &shared_keys);
+        let restored = restore_user_traffic(path, &shared.user_stats_ref(), &shared_keys);
         if restored > 0 {
             tracing::info!("traffic of {restored} user(s) restored from {}", path.display());
         }
     }
-    let traffic = dispatcher.user_stats_ref();
+    let traffic = shared.user_stats_ref();
 
     // The operator's `server_info`, read now and on every reload; clients
     // get it only inside the tunnel (see `server_info`).
@@ -264,7 +274,7 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
 
     // Background config hot-reloader for access keys
     let shared_keys_clone = shared_keys.clone();
-    let user_stats_clone = dispatcher.user_stats_ref();
+    let user_stats_clone = shared.user_stats_ref();
     let config_path_clone = config_path.clone();
     tokio::spawn(async move {
         let path_to_watch = if let Some(p) = config_path_clone {
@@ -457,7 +467,7 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
                 server_pk,
                 dns: dns_server.clone(),
                 keys: shared_keys.clone(),
-                stats: dispatcher.user_stats_ref(),
+                stats: shared.user_stats_ref(),
                 lookups: Default::default(),
                 devices: devices::DeviceStore::shared(config_path.as_ref().and_then(|p| p.parent()).map(|d| d.join("devices.json"))),
             }))
@@ -473,7 +483,7 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
     if let Some(api_cfg) = api_config {
         if api_cfg.enabled {
             let api_keys = shared_keys.clone();
-            let api_stats = dispatcher.user_stats_ref();
+            let api_stats = shared.user_stats_ref();
             let server_host = server_host.clone();
             let config_path_api = config_path.clone();
             let dns_server_api = dns_server.clone();
@@ -582,10 +592,10 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
     });
 
     let key_count = shared_keys.read().unwrap_or_else(|e| e.into_inner()).len();
-    tracing::info!(listeners = bind_addrs.len(), keys = key_count, "server started");
+    tracing::info!(listeners = bind_addrs.len(), keys = key_count, packet_loops = shard_count, "server started");
     tracing::info!("ARQ config: max_reorder=16384, reorder_buf=8192, sent_history=32768, rto=100ms");
     tokio::select! {
-        res = run_server_loop(sniff, sockets, dispatcher, ui_cmd_rx, ui_event_tx, shared_keys, router, stats_file.clone()) => {
+        res = run_server_loop(sniff, sockets, dispatchers, shared, ui_cmd_rx, ui_event_tx, shared_keys, router, stats_file.clone()) => {
             if let Err(e) = res {
                 tracing::error!("Server error: {e}");
             }
@@ -697,38 +707,48 @@ fn prepare_tls(t: &tls::TlsSettings) -> Option<(tokio_rustls::TlsAcceptor, Arc<t
     }
 }
 
+type TcpMap = std::sync::Arc<tokio::sync::RwLock<HashMap<std::net::SocketAddr, tokio::sync::mpsc::Sender<Bytes>>>>;
+
 #[allow(clippy::too_many_arguments)]
 async fn run_server_loop(
     sniff: SniffSettings,
     sockets: Vec<std::sync::Arc<UdpSocket>>,
-    mut dispatcher: Dispatcher,
+    dispatchers: Vec<Dispatcher>,
+    shared: Arc<dispatcher::Shared>,
     mut ui_cmd_rx: mpsc::UnboundedReceiver<UiCommand>,
     ui_event_tx: mpsc::UnboundedSender<UiEvent>,
     shared_keys: std::sync::Arc<std::sync::RwLock<HashMap<String, crate::api::UserMeta>>>,
     router: std::sync::Arc<crate::router::Router>,
     stats_file: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    let mut remotes: HashMap<(u32, u32), RemoteState> = HashMap::new();
-    // Unbounded, but holds no more data than the readers claimed from their
-    // sessions' send gates (see `send_gate`), plus the ends of streams.
-    let (stream_tx, mut stream_rx) = mpsc::unbounded_channel::<FromTarget>();
-    let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<(u32, u32, String, Vec<u8>)>(UDP_REPLY_QUEUE);
-    // Flow control: bytes of a stream written to its target, to be granted
-    // back to the client as a `Window`.
-    let (grant_tx, mut grant_rx) = mpsc::unbounded_channel::<(u32, u32, u32)>();
-    let (connect_tx, mut connect_rx) = mpsc::unbounded_channel::<relay::ConnectDone>();
-
-    let tcp_map = std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new()));
+    let tcp_map: TcpMap = std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
     // Replies go out of the socket the client reached us on (see
     // transport::udp), not a fixed "primary" one.
     let socket = std::sync::Arc::new(transport::udp::UdpSockets::new(sockets));
-    // Spawn a recv task for each socket, all feeding into the same channel
-    let (udp_tx, mut udp_rx) = mpsc::channel(UDP_INBOUND_QUEUE);
+
+    // Each shard's queues: datagrams from the carriers, and messages from the
+    // other shards (see `shards`).
+    let mut data_txs = Vec::with_capacity(dispatchers.len());
+    let mut data_rxs = Vec::with_capacity(dispatchers.len());
+    let mut control_txs = Vec::with_capacity(dispatchers.len());
+    let mut control_rxs = Vec::with_capacity(dispatchers.len());
+    for _ in 0..dispatchers.len() {
+        let (tx, rx) = mpsc::channel::<(Bytes, std::net::SocketAddr)>(UDP_INBOUND_QUEUE);
+        data_txs.push(tx);
+        data_rxs.push(rx);
+        let (tx, rx) = mpsc::unbounded_channel::<shards::Control>();
+        control_txs.push(tx);
+        control_rxs.push(rx);
+    }
+    shared.set_controls(control_txs.clone());
+    let inbound = shards::Inbound::new(shared.routes.clone(), data_txs);
+
+    // A recv task for each socket, handing each datagram to its shard.
     for (index, sock) in socket.sockets().iter().enumerate() {
         let sock_clone = sock.clone();
         let sockets = socket.clone();
-        let tx = udp_tx.clone();
+        let tx = inbound.clone();
         tokio::spawn(async move {
             let mut buf = vec![0_u8; 65535];
             loop {
@@ -775,7 +795,7 @@ async fn run_server_loop(
         limiter: limiter.clone(),
         pending: pending.clone(),
         tcp_map: tcp_map.clone(),
-        udp_tx: udp_tx.clone(),
+        udp_tx: inbound.clone(),
     });
     for addr in &sniff.tcp_listen {
         match tokio::net::TcpListener::bind(addr).await {
@@ -799,7 +819,7 @@ async fn run_server_loop(
             limiter,
             pending,
             tcp_map: tcp_map.clone(),
-            udp_tx: udp_tx.clone(),
+            udp_tx: inbound.clone(),
         });
         for addr in &sniff.https_listen {
             match tokio::net::TcpListener::bind(addr).await {
@@ -841,18 +861,19 @@ async fn run_server_loop(
         }
     }
 
-    drop(udp_tx); // Drop the original sender so the channel closes when all tasks end
+    drop(inbound); // The queues close when all carriers have ended
 
     if router.debug {
-        let _ = ui_event_tx.send(UiEvent::Log("Server loop started".to_string()));
+        let _ = ui_event_tx.send(UiEvent::Log(format!("Server loop started ({} packet loops)", dispatchers.len())));
         let _ = ui_event_tx.send(UiEvent::KeyCount(shared_keys.read().unwrap_or_else(|e| e.into_inner()).len()));
     }
 
-    let mut retransmit_tick = interval(Duration::from_millis(10));
-    let mut last_empty_app_log = Instant::now();
-    let mut peer_last_seen: HashMap<IpAddr, Instant> = HashMap::new();
-    let mut peer_available: HashMap<IpAddr, bool> = HashMap::new();
-    let session_backpressure: SessionBackpressure = Arc::new(RwLock::new(HashMap::new()));
+    let mut shard_tasks = tokio::task::JoinSet::new();
+    for ((dispatcher, data_rx), control_rx) in dispatchers.into_iter().zip(data_rxs).zip(control_rxs) {
+        let shard = Shard::new(dispatcher, tcp_map.clone(), socket.clone(), ui_event_tx.clone(), router.clone());
+        shard_tasks.spawn(Shard::run(shard, data_rx, control_rx));
+    }
+
     let started_at = std::time::SystemTime::now();
     let mut stats_tick = interval(STATS_INTERVAL);
 
@@ -862,8 +883,8 @@ async fn run_server_loop(
                 let snapshot = StatsFile {
                     written_at: unix_secs(std::time::SystemTime::now()),
                     started_at: unix_secs(started_at),
-                    sessions: dispatcher.active_sessions(),
-                    users: dispatcher.snapshot_all_users(),
+                    sessions: shared.active_sessions(),
+                    users: shared.snapshot_all_users(),
                 };
                 let path = stats_file.clone().unwrap();
                 tokio::task::spawn_blocking(move || {
@@ -887,169 +908,308 @@ async fn run_server_loop(
                         } else {
                             ostp_core::CloseReason::ServerShutdown
                         };
-                        dispatcher.close_all(reason);
-                        let until = Instant::now() + CLOSE_FLUSH;
-                        while Instant::now() < until {
-                            if let Err(e) = handle_tick(
-                                &mut dispatcher, &tcp_map, &socket, &mut remotes, &ui_event_tx,
-                                &mut peer_last_seen, &mut peer_available, &session_backpressure
-                            ).await {
-                                tracing::error!("handle_tick error: {}", e);
-                            }
-                            if dispatcher.closing_pending() == 0 {
-                                break;
-                            }
-                            // Acknowledgements of the Close frames; a resend
-                            // is due on the next turn.
-                            let wait = tokio::time::sleep(Duration::from_millis(10));
-                            tokio::pin!(wait);
-                            loop {
-                                tokio::select! {
-                                    _ = &mut wait => break,
-                                    received = udp_rx.recv() => match received {
-                                        Some((packet, peer)) => { let _ = dispatcher.on_datagram(peer, packet); }
-                                        None => break,
-                                    },
-                                }
-                            }
+                        for tx in &control_txs {
+                            let _ = tx.send(shards::Control::Shutdown(reason));
                         }
+                        // Each shard sends its sessions their `Close` and ends.
+                        while shard_tasks.join_next().await.is_some() {}
                         break;
                     }
                 }
             }
-            received = udp_rx.recv() => {
-                if let Some((packet, peer)) = received {
-                    if let Err(e) = handle_udp_packet(
-                        packet, peer, &mut dispatcher, &tcp_map, &socket, &mut remotes, &ui_event_tx,
-                        udp_reply_tx.clone(), connect_tx.clone(),
-                        router.clone(),
-                        &mut peer_last_seen, &mut peer_available, &mut last_empty_app_log,
-                        &session_backpressure
-                    ).await {
-                        tracing::error!("handle_udp_packet error: {}", e);
-                    }
-                }
-            }
-            Some(FromTarget { session_id, stream_id, gate, out }) = stream_rx.recv() => {
-                if let StreamOut::Data(_, frames) = &out {
-                    // Sent below, or discarded: either way no longer queued.
-                    gate.sent(*frames);
-                }
-                let current = session_backpressure
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&session_id)
-                    .is_some_and(|g| Arc::ptr_eq(g, &gate));
-                if !current {
-                    continue;
-                }
-                match out {
-                    StreamOut::Data(data, _) => {
-                        let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Data(data), &mut dispatcher, &socket, &ui_event_tx, &tcp_map).await;
-                    }
-                    StreamOut::Fin => {
-                        // The target will send no more; the client may still
-                        // send. The stream is over when it has said so too.
-                        let finished = remotes.get_mut(&(session_id, stream_id)).map(|r| r.halves.local_fin());
-                        if let Some(finished) = finished {
-                            let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Fin, &mut dispatcher, &socket, &ui_event_tx, &tcp_map).await;
-                            if finished {
-                                relay::end_stream(session_id, stream_id, &mut remotes, &mut dispatcher);
-                            }
-                        }
-                    }
-                    StreamOut::Close => {
-                        let msg = if dispatcher.is_v6(session_id) {
-                            RelayMessage::Abort(ostp_core::relay::ABORT_IO_ERROR)
-                        } else {
-                            RelayMessage::Close
-                        };
-                        let _ = relay::send_relay_to_stream(session_id, stream_id, msg, &mut dispatcher, &socket, &ui_event_tx, &tcp_map).await;
-                        relay::end_stream(session_id, stream_id, &mut remotes, &mut dispatcher);
-                    }
-                }
-            }
-            Some((session_id, stream_id, bytes)) = grant_rx.recv() => {
-                if remotes.contains_key(&(session_id, stream_id)) {
-                    let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Window(bytes), &mut dispatcher, &socket, &ui_event_tx, &tcp_map).await;
-                }
-            }
-            Some((session_id, stream_id, target, data)) = udp_reply_rx.recv() => {
-                let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::UdpData(target, data), &mut dispatcher, &socket, &ui_event_tx, &tcp_map).await;
-            }
-            Some(relay::ConnectDone { session_id, stream_id, token, target, result }) = connect_rx.recv() => {
-                // The stream (or its session) may have ended while the
-                // connect was under way: then the connection is dropped here,
-                // which closes it, and the key's slot goes back.
-                let wanted = dispatcher.finish_connect(session_id, stream_id, token);
-                match result {
-                    Ok(connected) if !wanted => {
-                        drop(connected);
-                        let _ = ui_event_tx.send(UiEvent::Log(format!("Stream [{session_id}:{stream_id}] ended before its target answered, connection closed")));
-                    }
-                    Err(_) if !wanted => {}
-                    Ok(connected) => {
-                        let relay::Started { writer, cancel_tx, window } = connected.start(session_id, stream_id, stream_tx.clone());
-                        let (data_tx, mut data_rx) = mpsc::unbounded_channel::<Bytes>();
-                        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                        let writer_queued = queued.clone();
-                        let mut writer_task = writer;
-                        let flow_control = window.is_some();
-                        let grants = grant_tx.clone();
-                        tokio::spawn(async move {
-                            // Written to the target since the last grant.
-                            let mut written: u32 = 0;
-                            while let Some(data) = data_rx.recv().await {
-                                if tokio::io::AsyncWriteExt::write_all(&mut writer_task, &data).await.is_err() {
-                                    break;
-                                }
-                                writer_queued.fetch_sub(data.len(), std::sync::atomic::Ordering::Relaxed);
-                                if flow_control {
-                                    written = written.saturating_add(data.len() as u32);
-                                    if written >= ostp_core::relay::WINDOW_UPDATE_STEP {
-                                        let _ = grants.send((session_id, stream_id, written));
-                                        written = 0;
-                                    }
-                                }
-                            }
-                            // The queue is closed: the client said it will write
-                            // no more (v6 `Fin`) or the stream ended. After the
-                            // last queued byte the target gets its end of
-                            // stream; its reply still comes back.
-                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer_task).await;
-                        });
-                        let v6 = dispatcher.is_v6(session_id);
-                        remotes.insert((session_id, stream_id), RemoteState { data_tx: Some(data_tx), halves: Default::default(), queued, udp_tx: None, cancel_tx, is_dns: false, window });
-                        let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::ConnectOk, &mut dispatcher, &socket, &ui_event_tx, &tcp_map).await;
-                        if flow_control && !v6 {
-                            // v5, client's upload on this stream: its first window. It
-                            // also tells the client that this stream uses flow control.
-                            // In v6 the window is part of every stream and starts at
-                            // `INITIAL_STREAM_WINDOW` on both sides without a message.
-                            let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Window(ostp_core::relay::INITIAL_STREAM_WINDOW), &mut dispatcher, &socket, &ui_event_tx, &tcp_map).await;
-                        }
-                        let _ = ui_event_tx.send(logs::connect_ok(session_id, stream_id, &target));
-                    }
-                    Err(err) => {
-                        let _ = ui_event_tx.send(logs::connect_failed(session_id, stream_id, &target, &err));
-                        let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Error(format!("connect failed: {err}")), &mut dispatcher, &socket, &ui_event_tx, &tcp_map).await;
-                        // The stream never started (v6: its slot is given back).
-                        dispatcher.release_stream(session_id, stream_id);
-                    }
-                }
-            }
-            _ = retransmit_tick.tick() => {
-                if let Err(e) = handle_tick(
-                    &mut dispatcher, &tcp_map, &socket, &mut remotes, &ui_event_tx,
-                    &mut peer_last_seen, &mut peer_available, &session_backpressure
-                ).await {
-                    tracing::error!("handle_tick error: {}", e);
-                }
+            // A packet loop never ends by itself: if one did (a panic), its
+            // clients would hang. The server stops instead, and the service
+            // manager starts it again, as when the single loop failed.
+            Some(ended) = shard_tasks.join_next() => {
+                anyhow::bail!("a packet loop stopped: {ended:?}");
             }
         }
     }
 
     Ok(())
+}
+
+/// One packet loop: the sessions of one shard (see `shards`), their streams
+/// and send gates, and their 10 ms tick.
+struct Shard {
+    dispatcher: Dispatcher,
+    tcp_map: TcpMap,
+    socket: Arc<transport::udp::UdpSockets>,
+    ui_event_tx: mpsc::UnboundedSender<UiEvent>,
+    router: Arc<router::Router>,
+    remotes: HashMap<(u32, u32), RemoteState>,
+    peer_last_seen: HashMap<IpAddr, Instant>,
+    peer_available: HashMap<IpAddr, bool>,
+    last_empty_app_log: Instant,
+    session_backpressure: SessionBackpressure,
+    // Unbounded, but holds no more data than the readers claimed from their
+    // sessions' send gates (see `send_gate`), plus the ends of streams.
+    stream_tx: mpsc::UnboundedSender<FromTarget>,
+    udp_reply_tx: mpsc::Sender<(u32, u32, String, Vec<u8>)>,
+    // Flow control: bytes of a stream written to its target, to be granted
+    // back to the client as a `Window`.
+    grant_tx: mpsc::UnboundedSender<(u32, u32, u32)>,
+    connect_tx: relay::ConnectTx,
+}
+
+/// The receiving ends of a shard's own queues.
+struct ShardQueues {
+    stream_rx: mpsc::UnboundedReceiver<FromTarget>,
+    udp_reply_rx: mpsc::Receiver<(u32, u32, String, Vec<u8>)>,
+    grant_rx: mpsc::UnboundedReceiver<(u32, u32, u32)>,
+    connect_rx: mpsc::UnboundedReceiver<relay::ConnectDone>,
+}
+
+impl Shard {
+    fn new(
+        dispatcher: Dispatcher,
+        tcp_map: TcpMap,
+        socket: Arc<transport::udp::UdpSockets>,
+        ui_event_tx: mpsc::UnboundedSender<UiEvent>,
+        router: Arc<router::Router>,
+    ) -> (Self, ShardQueues) {
+        let (stream_tx, stream_rx) = mpsc::unbounded_channel::<FromTarget>();
+        let (udp_reply_tx, udp_reply_rx) = mpsc::channel::<(u32, u32, String, Vec<u8>)>(UDP_REPLY_QUEUE);
+        let (grant_tx, grant_rx) = mpsc::unbounded_channel::<(u32, u32, u32)>();
+        let (connect_tx, connect_rx) = mpsc::unbounded_channel::<relay::ConnectDone>();
+        let shard = Self {
+            dispatcher,
+            tcp_map,
+            socket,
+            ui_event_tx,
+            router,
+            remotes: HashMap::new(),
+            peer_last_seen: HashMap::new(),
+            peer_available: HashMap::new(),
+            last_empty_app_log: Instant::now(),
+            session_backpressure: Arc::new(RwLock::new(HashMap::new())),
+            stream_tx,
+            udp_reply_tx,
+            grant_tx,
+            connect_tx,
+        };
+        (shard, ShardQueues { stream_rx, udp_reply_rx, grant_rx, connect_rx })
+    }
+
+    async fn datagram(&mut self, packet: Bytes, peer: std::net::SocketAddr, hint: Option<u32>) {
+        if let Err(e) = handle_udp_packet(
+            packet, peer, hint, &mut self.dispatcher, &self.tcp_map, &self.socket, &mut self.remotes, &self.ui_event_tx,
+            self.udp_reply_tx.clone(), self.connect_tx.clone(),
+            self.router.clone(),
+            &mut self.peer_last_seen, &mut self.peer_available, &mut self.last_empty_app_log,
+            &self.session_backpressure
+        ).await {
+            tracing::error!("handle_udp_packet error: {}", e);
+        }
+    }
+
+    async fn tick(&mut self) {
+        if let Err(e) = handle_tick(
+            &mut self.dispatcher, &self.tcp_map, &self.socket, &mut self.remotes, &self.ui_event_tx,
+            &mut self.peer_last_seen, &mut self.peer_available, &self.session_backpressure
+        ).await {
+            tracing::error!("handle_tick error: {}", e);
+        }
+    }
+
+    /// A message from another shard; `Some` when the server is stopping.
+    async fn control(&mut self, msg: shards::Control) -> Option<ostp_core::CloseReason> {
+        match msg {
+            shards::Control::Adopt(adopted) => self.dispatcher.adopt(*adopted),
+            shards::Control::Datagram { peer, packet, sid } => self.datagram(packet, peer, Some(sid)).await,
+            shards::Control::Drop { sid, token, reason } => self.dispatcher.drop_if(sid, token, reason),
+            shards::Control::Shutdown(reason) => return Some(reason),
+        }
+        None
+    }
+
+    async fn run(
+        self_and_queues: (Self, ShardQueues),
+        mut data_rx: mpsc::Receiver<(Bytes, std::net::SocketAddr)>,
+        mut control_rx: mpsc::UnboundedReceiver<shards::Control>,
+    ) {
+        let (mut shard, queues) = self_and_queues;
+        let ShardQueues { mut stream_rx, mut udp_reply_rx, mut grant_rx, mut connect_rx } = queues;
+        let mut retransmit_tick = interval(Duration::from_millis(10));
+
+        let reason = 'serving: loop {
+            tokio::select! {
+                Some(msg) = control_rx.recv() => {
+                    if let Some(reason) = shard.control(msg).await {
+                        break 'serving reason;
+                    }
+                }
+                Some((packet, peer)) = data_rx.recv() => {
+                    // What other shards sent first: a session handed over
+                    // here is installed before the first datagram routed to
+                    // it (see `shards`).
+                    while let Ok(msg) = control_rx.try_recv() {
+                        if let Some(reason) = shard.control(msg).await {
+                            break 'serving reason;
+                        }
+                    }
+                    shard.datagram(packet, peer, None).await;
+                }
+                Some(FromTarget { session_id, stream_id, gate, out }) = stream_rx.recv() => {
+                    shard.from_target(session_id, stream_id, gate, out).await;
+                }
+                Some((session_id, stream_id, bytes)) = grant_rx.recv() => {
+                    if shard.remotes.contains_key(&(session_id, stream_id)) {
+                        let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Window(bytes), &mut shard.dispatcher, &shard.socket, &shard.ui_event_tx, &shard.tcp_map).await;
+                    }
+                }
+                Some((session_id, stream_id, target, data)) = udp_reply_rx.recv() => {
+                    let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::UdpData(target, data), &mut shard.dispatcher, &shard.socket, &shard.ui_event_tx, &shard.tcp_map).await;
+                }
+                Some(done) = connect_rx.recv() => {
+                    shard.connect_done(done).await;
+                }
+                _ = retransmit_tick.tick() => {
+                    shard.tick().await;
+                }
+            }
+        };
+
+        // Every v6 session of this shard is told the server is stopping
+        // (`reason`), and its `Close` resent until acknowledged, for at most
+        // CLOSE_FLUSH.
+        shard.dispatcher.close_all(reason);
+        let until = Instant::now() + CLOSE_FLUSH;
+        while Instant::now() < until {
+            shard.tick().await;
+            if shard.dispatcher.closing_pending() == 0 {
+                break;
+            }
+            // Acknowledgements of the Close frames; a resend
+            // is due on the next turn.
+            let wait = tokio::time::sleep(Duration::from_millis(10));
+            tokio::pin!(wait);
+            loop {
+                tokio::select! {
+                    _ = &mut wait => break,
+                    received = data_rx.recv() => match received {
+                        Some((packet, peer)) => { let _ = shard.dispatcher.on_datagram(peer, packet); }
+                        None => break,
+                    },
+                    Some(msg) = control_rx.recv() => match msg {
+                        // Closed at once: the server is stopping.
+                        shards::Control::Adopt(adopted) => shard.dispatcher.adopt(*adopted),
+                        shards::Control::Datagram { peer, packet, sid } => { let _ = shard.dispatcher.on_datagram_for(peer, packet, Some(sid)); }
+                        shards::Control::Drop { sid, token, reason } => shard.dispatcher.drop_if(sid, token, reason),
+                        shards::Control::Shutdown(_) => {}
+                    },
+                }
+            }
+        }
+    }
+
+    async fn from_target(&mut self, session_id: u32, stream_id: u32, gate: Arc<send_gate::SendGate>, out: StreamOut) {
+        if let StreamOut::Data(_, frames) = &out {
+            // Sent below, or discarded: either way no longer queued.
+            gate.sent(*frames);
+        }
+        let current = self
+            .session_backpressure
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session_id)
+            .is_some_and(|g| Arc::ptr_eq(g, &gate));
+        if !current {
+            return;
+        }
+        let dispatcher = &mut self.dispatcher;
+        let (socket, ui_event_tx, tcp_map) = (&self.socket, &self.ui_event_tx, &self.tcp_map);
+        match out {
+            StreamOut::Data(data, _) => {
+                let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Data(data), dispatcher, socket, ui_event_tx, tcp_map).await;
+            }
+            StreamOut::Fin => {
+                // The target will send no more; the client may still
+                // send. The stream is over when it has said so too.
+                let finished = self.remotes.get_mut(&(session_id, stream_id)).map(|r| r.halves.local_fin());
+                if let Some(finished) = finished {
+                    let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Fin, dispatcher, socket, ui_event_tx, tcp_map).await;
+                    if finished {
+                        relay::end_stream(session_id, stream_id, &mut self.remotes, dispatcher);
+                    }
+                }
+            }
+            StreamOut::Close => {
+                let msg = if dispatcher.is_v6(session_id) {
+                    RelayMessage::Abort(ostp_core::relay::ABORT_IO_ERROR)
+                } else {
+                    RelayMessage::Close
+                };
+                let _ = relay::send_relay_to_stream(session_id, stream_id, msg, dispatcher, socket, ui_event_tx, tcp_map).await;
+                relay::end_stream(session_id, stream_id, &mut self.remotes, dispatcher);
+            }
+        }
+    }
+
+    async fn connect_done(&mut self, done: relay::ConnectDone) {
+        let relay::ConnectDone { session_id, stream_id, token, target, result } = done;
+        let dispatcher = &mut self.dispatcher;
+        let (socket, ui_event_tx, tcp_map) = (&self.socket, &self.ui_event_tx, &self.tcp_map);
+        // The stream (or its session) may have ended while the
+        // connect was under way: then the connection is dropped here,
+        // which closes it, and the key's slot goes back.
+        let wanted = dispatcher.finish_connect(session_id, stream_id, token);
+        match result {
+            Ok(connected) if !wanted => {
+                drop(connected);
+                let _ = ui_event_tx.send(UiEvent::Log(format!("Stream [{session_id}:{stream_id}] ended before its target answered, connection closed")));
+            }
+            Err(_) if !wanted => {}
+            Ok(connected) => {
+                let relay::Started { writer, cancel_tx, window } = connected.start(session_id, stream_id, self.stream_tx.clone());
+                let (data_tx, mut data_rx) = mpsc::unbounded_channel::<Bytes>();
+                let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let writer_queued = queued.clone();
+                let mut writer_task = writer;
+                let flow_control = window.is_some();
+                let grants = self.grant_tx.clone();
+                tokio::spawn(async move {
+                    // Written to the target since the last grant.
+                    let mut written: u32 = 0;
+                    while let Some(data) = data_rx.recv().await {
+                        if tokio::io::AsyncWriteExt::write_all(&mut writer_task, &data).await.is_err() {
+                            break;
+                        }
+                        writer_queued.fetch_sub(data.len(), std::sync::atomic::Ordering::Relaxed);
+                        if flow_control {
+                            written = written.saturating_add(data.len() as u32);
+                            if written >= ostp_core::relay::WINDOW_UPDATE_STEP {
+                                let _ = grants.send((session_id, stream_id, written));
+                                written = 0;
+                            }
+                        }
+                    }
+                    // The queue is closed: the client said it will write
+                    // no more (v6 `Fin`) or the stream ended. After the
+                    // last queued byte the target gets its end of
+                    // stream; its reply still comes back.
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer_task).await;
+                });
+                let v6 = dispatcher.is_v6(session_id);
+                self.remotes.insert((session_id, stream_id), RemoteState { data_tx: Some(data_tx), halves: Default::default(), queued, udp_tx: None, cancel_tx, is_dns: false, window });
+                let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::ConnectOk, dispatcher, socket, ui_event_tx, tcp_map).await;
+                if flow_control && !v6 {
+                    // v5, client's upload on this stream: its first window. It
+                    // also tells the client that this stream uses flow control.
+                    // In v6 the window is part of every stream and starts at
+                    // `INITIAL_STREAM_WINDOW` on both sides without a message.
+                    let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Window(ostp_core::relay::INITIAL_STREAM_WINDOW), dispatcher, socket, ui_event_tx, tcp_map).await;
+                }
+                let _ = ui_event_tx.send(logs::connect_ok(session_id, stream_id, &target));
+            }
+            Err(err) => {
+                let _ = ui_event_tx.send(logs::connect_failed(session_id, stream_id, &target, &err));
+                let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::Error(format!("connect failed: {err}")), dispatcher, socket, ui_event_tx, tcp_map).await;
+                // The stream never started (v6: its slot is given back).
+                dispatcher.release_stream(session_id, stream_id);
+            }
+        }
+    }
 }
 
 /// Traffic per user, written next to the config every `STATS_INTERVAL` and on
@@ -1244,9 +1404,11 @@ fn write_stats_file(path: &std::path::Path, stats: &StatsFile) -> std::io::Resul
     std::fs::rename(&tmp, path)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_udp_packet(
     packet: Bytes,
     peer: std::net::SocketAddr,
+    hint: Option<u32>,
     dispatcher: &mut Dispatcher,
     tcp_map: &std::sync::Arc<tokio::sync::RwLock<HashMap<std::net::SocketAddr, tokio::sync::mpsc::Sender<Bytes>>>>,
     socket: &transport::udp::UdpSockets,
@@ -1261,7 +1423,7 @@ async fn handle_udp_packet(
     session_backpressure: &SessionBackpressure,
 ) -> Result<()> {
     let size = packet.len();
-    let outcome = dispatcher.on_datagram(peer, packet.clone());
+    let outcome = dispatcher.on_datagram_for(peer, packet, hint);
     // A new handshake took the id of a dropped session: its streams are
     // closed before the new session can open any.
     for sid in dispatcher.take_replaced() {
@@ -1269,7 +1431,7 @@ async fn handle_udp_packet(
         release_session(sid, remotes, session_backpressure);
     }
     match outcome {
-        Ok(DispatchOutcome::Junk) => return Ok(()),
+        Ok(DispatchOutcome::Junk) | Ok(DispatchOutcome::Forwarded) => return Ok(()),
         Ok(DispatchOutcome::Unauthorized) => {
             let _ = ui_event_tx.send(UiEvent::UnauthorizedProbe { peer: peer.ip(), bytes: size });
         }

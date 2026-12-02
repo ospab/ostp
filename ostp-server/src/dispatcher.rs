@@ -20,6 +20,9 @@ pub enum DispatchOutcome {
     Unauthorized,
     /// Packet matched a registered key's per-key junk marker — drop silently.
     Junk,
+    /// The datagram belongs to another shard's session and was passed on to
+    /// it: nothing to do here.
+    Forwarded,
     Accepted {
         responses: Vec<Bytes>,
         app_payloads: Vec<(u32, u32, Bytes)>, // session_id, stream_id, payload
@@ -82,6 +85,11 @@ pub struct UserStatsSnapshot {
 
 pub struct PeerState {
     pub machine: ProtocolMachine,
+    /// Names this session in the registry (`Shared`); a newer session under
+    /// the same id has another.
+    pub token: u64,
+    /// `last_seen` as the registry sees it, in ms since `Shared::epoch`.
+    pub seen: Arc<AtomicU64>,
     pub last_addr: SocketAddr,
     pub obfuscation_key: [u8; 8],
     pub last_seen: std::time::Instant,
@@ -98,16 +106,194 @@ pub struct PeerState {
 /// A session gets its `ServerInfo` at most this often.
 pub const INFO_REQUEST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A session handed to another shard right after its handshake.
+pub struct Adopted {
+    pub sid: u32,
+    pub state: PeerState,
+}
+
+/// A live session as every shard sees it.
+struct Registered {
+    shard: usize,
+    token: u64,
+    access_key: String,
+    obfuscation_key: [u8; 8],
+    seen: Arc<AtomicU64>,
+}
+
+/// Every live session of the server, whichever shard owns it: the session
+/// limits (server-wide and per key), a session id taken again, and the scan
+/// for a client that moved all need them all.
+struct Registry {
+    sessions: HashMap<u32, Registered>,
+    per_shard: Vec<usize>,
+}
+
+impl Registry {
+    /// Forgets `sid` if it is still the session `token` names.
+    fn remove(&mut self, sid: u32, token: u64) -> bool {
+        match self.sessions.get(&sid) {
+            Some(r) if r.token == token => {
+                let r = self.sessions.remove(&sid).expect("present");
+                self.per_shard[r.shard] = self.per_shard[r.shard].saturating_sub(1);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Handshake state that must hold across shards: a handshake is accepted
+/// once, whichever shard sees which copy.
+struct Replay {
+    cache: HashMap<Vec<u8>, u64>,
+    /// See `Dispatcher::on_datagram`: the reply to each accepted v6
+    /// handshake, by the hash of its Noise message.
+    hs_replies: HashMap<[u8; 32], (u64, Bytes, SocketAddr)>,
+    last_purge: Option<std::time::Instant>,
+}
+
+/// The rate limits of the expensive paths, server-wide.
+struct Gates {
+    /// Trying every key on a would-be handshake (an X25519 operation per key),
+    /// per source with a server-wide cap that sources which authenticated
+    /// recently skip; see `admission`.
+    trials: crate::admission::Admission,
+    /// Scanning the sessions for one that roamed to a new address, per
+    /// source; see `admission`.
+    roaming: crate::admission::Admission,
+}
+
+/// What the shards of one server share (see `shards`). Locked only on the
+/// rare paths (handshakes, a moved client, a session ending, a new target
+/// connection); a datagram of a known session touches none of it.
+pub struct Shared {
+    access_keys: Arc<RwLock<HashMap<String, crate::api::UserMeta>>>,
+    user_stats: Arc<RwLock<HashMap<String, Arc<UserStats>>>>,
+    replay: std::sync::Mutex<Replay>,
+    gates: std::sync::Mutex<Gates>,
+    registry: std::sync::Mutex<Registry>,
+    /// Open connections (TCP streams, UDP associations) per key; see
+    /// `stream_permit`.
+    stream_limits: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>,
+    /// Set when the server is stopping, with what clients are told: no new
+    /// session is accepted, only the acknowledgements of the `Close` frames
+    /// are read.
+    stopping: std::sync::Mutex<Option<CloseReason>>,
+    next_token: AtomicU64,
+    epoch: std::time::Instant,
+    pub(crate) routes: Arc<crate::shards::Routes>,
+    /// Each shard's control queue, set once the shards exist.
+    controls: std::sync::OnceLock<Vec<tokio::sync::mpsc::UnboundedSender<crate::shards::Control>>>,
+}
+
+impl Shared {
+    pub fn new(access_keys: Arc<RwLock<HashMap<String, crate::api::UserMeta>>>, shards: usize) -> Arc<Self> {
+        let mut initial_stats = HashMap::new();
+        for (key, meta) in access_keys.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            initial_stats.insert(key.clone(), Arc::new(UserStats::new(meta.limit_bytes)));
+        }
+        let routes = Arc::new(crate::shards::Routes::new(shards));
+        Arc::new(Self {
+            access_keys,
+            user_stats: Arc::new(RwLock::new(initial_stats)),
+            replay: std::sync::Mutex::new(Replay { cache: HashMap::new(), hs_replies: HashMap::new(), last_purge: None }),
+            gates: std::sync::Mutex::new(Gates {
+                trials: crate::admission::Admission::new(TRIAL_SOURCE_RATE, TRIAL_SOURCE_BURST, TRIAL_RATE),
+                roaming: crate::admission::Admission::new(ROAMING_SOURCE_RATE, ROAMING_SOURCE_BURST, ROAMING_RATE),
+            }),
+            registry: std::sync::Mutex::new(Registry { sessions: HashMap::new(), per_shard: vec![0; routes.shards()] }),
+            stream_limits: std::sync::Mutex::new(HashMap::new()),
+            stopping: std::sync::Mutex::new(None),
+            next_token: AtomicU64::new(1),
+            epoch: std::time::Instant::now(),
+            routes,
+            controls: std::sync::OnceLock::new(),
+        })
+    }
+
+    pub fn shards(&self) -> usize {
+        self.routes.shards()
+    }
+
+    /// The shards' control queues, in shard order.
+    pub(crate) fn set_controls(&self, controls: Vec<tokio::sync::mpsc::UnboundedSender<crate::shards::Control>>) {
+        let _ = self.controls.set(controls);
+    }
+
+    fn control(&self, shard: usize, msg: crate::shards::Control) {
+        if let Some(tx) = self.controls.get().and_then(|c| c.get(shard)) {
+            let _ = tx.send(msg);
+        }
+    }
+
+    pub fn user_stats_ref(&self) -> Arc<RwLock<HashMap<String, Arc<UserStats>>>> {
+        self.user_stats.clone()
+    }
+
+    fn millis(&self, t: std::time::Instant) -> u64 {
+        t.saturating_duration_since(self.epoch).as_millis() as u64
+    }
+
+    fn stopping(&self) -> Option<CloseReason> {
+        *self.stopping.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Live sessions of the whole server.
+    pub fn active_sessions(&self) -> usize {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner()).sessions.len()
+    }
+
+    /// Every user's traffic, with whether one of its sessions is live (on any
+    /// shard) and when it was last heard from.
+    pub fn snapshot_all_users(&self) -> Vec<UserStatsSnapshot> {
+        let mut online_keys: HashMap<String, u64> = HashMap::new();
+        for r in self.registry.lock().unwrap_or_else(|e| e.into_inner()).sessions.values() {
+            let seen = r.seen.load(Ordering::Relaxed);
+            let e = online_keys.entry(r.access_key.clone()).or_insert(seen);
+            *e = (*e).max(seen);
+        }
+        let now = self.millis(std::time::Instant::now());
+        snapshot_users(&self.user_stats, |key| online_keys.get(key).map(|&seen| std::time::Duration::from_millis(now.saturating_sub(seen))))
+    }
+}
+
+/// The users' traffic; `idle` says how long ago a live session of the key
+/// was last heard from (`None`: no live session).
+fn snapshot_users(
+    user_stats: &Arc<RwLock<HashMap<String, Arc<UserStats>>>>,
+    idle: impl Fn(&str) -> Option<std::time::Duration>,
+) -> Vec<UserStatsSnapshot> {
+    let stats = user_stats.read().unwrap_or_else(|e| e.into_inner());
+    let current_sys_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    stats
+        .iter()
+        .map(|(key, us)| {
+            let idle = idle(key);
+            UserStatsSnapshot {
+                access_key: key.clone(),
+                name: None,
+                bytes_up: us.bytes_up.load(Ordering::Relaxed),
+                bytes_down: us.bytes_down.load(Ordering::Relaxed),
+                connections: us.connections.load(Ordering::Relaxed),
+                limit_bytes: us.limit_bytes,
+                online: idle.is_some(),
+                last_seen: idle.map(|d| current_sys_time.saturating_sub(d.as_secs())),
+                expires_at: None,
+            }
+        })
+        .collect()
+}
+
 pub struct Dispatcher {
     peer_machines: HashMap<u32, PeerState>,
     addr_to_session: HashMap<SocketAddr, u32>,
     machine_config: ProtocolConfig,
     access_keys: Arc<RwLock<HashMap<String, crate::api::UserMeta>>>,
     user_stats: Arc<RwLock<HashMap<String, Arc<UserStats>>>>,
-    replay_cache: std::collections::HashMap<Vec<u8>, u64>,
-    /// Scanning the sessions for one that roamed to a new address, per
-    /// source; see `admission`.
-    roaming: crate::admission::Admission,
+    /// What all shards share, and which shard this is.
+    shared: Arc<Shared>,
+    shard: usize,
     /// Cache of per-key derived secrets (obf key / psk / padding). These are a
     /// pure function of the access key + PROTOCOL_VERSION, so they never change
     /// for a given key — computing the HKDF on every unknown datagram, for every
@@ -118,13 +304,6 @@ pub struct Dispatcher {
     /// when the window rolls; within a window it's an HMAC we compute once, not
     /// twice per key per packet.
     junk_cache: HashMap<String, (u64, [u8; 4], [u8; 4])>,
-    /// Trying every key on a would-be handshake (an X25519 operation per key),
-    /// per source with a server-wide cap that sources which authenticated
-    /// recently skip; see `admission`.
-    trials: crate::admission::Admission,
-    /// Open connections (TCP streams, UDP associations) per key; see
-    /// `stream_permit`.
-    stream_limits: HashMap<String, Arc<tokio::sync::Semaphore>>,
     /// Sessions removed by `drop_session` since the last tick.
     dropped: Vec<u32>,
     /// The server's static private key. `Some`: v6 handshakes are accepted.
@@ -132,17 +311,6 @@ pub struct Dispatcher {
     /// The transitional mode: v5 handshakes are accepted as well.
     accept_v5: bool,
     v6_secrets_cache: HashMap<String, ostp_core::crypto::V6Secrets>,
-    /// The reply to each accepted v6 handshake, by the SHA-256 of its Noise
-    /// message (not of the datagram: nonce and padding vary between copies),
-    /// with the handshake's timestamp. A client whose reply was lost sends the
-    /// handshake again; it gets the same reply instead of silence (the replay
-    /// check would drop it). Kept as long as the replay
-    /// cache keeps the handshake. The reply goes only to the address the
-    /// handshake first came from: its content is useless to anyone else (it
-    /// is encrypted to the client's ephemeral key), but that a reply comes at
-    /// all told a censor who replayed a captured handshake from its own
-    /// address that an OSTP server listens here.
-    hs_replies: HashMap<[u8; 32], (u64, Bytes, SocketAddr)>,
     /// Streams the core reset on a tick (this side gave up on a frame), for the
     /// server loop to close their targets; see `take_resets`.
     pending_resets: Vec<(u32, u32)>,
@@ -153,9 +321,6 @@ pub struct Dispatcher {
     closing: HashMap<u32, ClosingSession>,
     /// `Close` frames built since the last tick, sent by it.
     pending_frames: Vec<(Bytes, SocketAddr)>,
-    /// Set when the server is stopping: no new session is accepted, only the
-    /// acknowledgements of the `Close` frames are read.
-    closing_only: bool,
     /// Target connections being set up, by stream, with the token of the
     /// attempt (`begin_connect`). An entry goes when the stream ends or its
     /// session does, so a connect that completes afterwards is dropped.
@@ -216,6 +381,18 @@ const SEND_BUDGET_HORIZON: std::time::Duration = std::time::Duration::from_milli
 /// descriptors (LimitNOFILE); without this one key could take them all.
 const MAX_STREAMS_PER_KEY: usize = 4096;
 
+/// Whether the header of `packet` deobfuscates to `sid` under the session's
+/// key: the datagram is that session's (or garbage; the machine decides).
+fn header_names(packet: &[u8], sid: u32, obfuscation_key: &[u8; 8]) -> bool {
+    if packet.len() < 12 {
+        return false;
+    }
+    let mut header = [0u8; 12];
+    header.copy_from_slice(&packet[0..12]);
+    ostp_core::crypto::deobfuscate_header_inplace(&mut header, &packet[12..], obfuscation_key, false);
+    u32::from_be_bytes([header[0], header[1], header[2], header[3]]) == sid
+}
+
 /// Short, non-reversible fingerprint of an access key for logs. The access key
 /// is a shared secret, so it must never be written to logs verbatim; this lets
 /// an operator correlate events without exposing the key itself.
@@ -227,32 +404,30 @@ pub(crate) fn key_fp(access_key: &str) -> String {
 
 #[allow(dead_code)]
 impl Dispatcher {
+    /// A server of one shard.
     pub fn new(machine_config: ProtocolConfig, access_keys: Arc<RwLock<HashMap<String, crate::api::UserMeta>>>) -> Self {
-        let mut initial_stats = HashMap::new();
-        for (key, meta) in access_keys.read().unwrap_or_else(|e| e.into_inner()).iter() {
-            initial_stats.insert(key.clone(), Arc::new(UserStats::new(meta.limit_bytes)));
-        }
+        Self::shard(machine_config, Shared::new(access_keys, 1), 0)
+    }
+
+    /// Shard `shard` of the server whose common state is `shared`.
+    pub fn shard(machine_config: ProtocolConfig, shared: Arc<Shared>, shard: usize) -> Self {
         Self {
             peer_machines: HashMap::new(),
             addr_to_session: HashMap::new(),
             machine_config,
-            access_keys,
-            user_stats: Arc::new(RwLock::new(initial_stats)),
-            replay_cache: std::collections::HashMap::new(),
-            roaming: crate::admission::Admission::new(ROAMING_SOURCE_RATE, ROAMING_SOURCE_BURST, ROAMING_RATE),
+            access_keys: shared.access_keys.clone(),
+            user_stats: shared.user_stats.clone(),
+            shared,
+            shard,
             secrets_cache: HashMap::new(),
             junk_cache: HashMap::new(),
-            trials: crate::admission::Admission::new(TRIAL_SOURCE_RATE, TRIAL_SOURCE_BURST, TRIAL_RATE),
-            stream_limits: HashMap::new(),
             dropped: Vec::new(),
             server_key: None,
             accept_v5: true,
             v6_secrets_cache: HashMap::new(),
-            hs_replies: HashMap::new(),
             pending_resets: Vec::new(),
             closing: HashMap::new(),
             pending_frames: Vec::new(),
-            closing_only: false,
             connecting: HashMap::new(),
             next_connect: 0,
             replaced: Vec::new(),
@@ -308,42 +483,16 @@ impl Dispatcher {
         self.user_stats.clone()
     }
 
-    /// Snapshot all user stats for API responses.
+    /// Snapshot all user stats, with this shard's sessions as the live ones
+    /// (the server's view is `Shared::snapshot_all_users`).
     pub fn snapshot_all_users(&self) -> Vec<UserStatsSnapshot> {
-        let stats = self.user_stats.read().unwrap_or_else(|e| e.into_inner());
-        let mut online_keys: HashMap<String, std::time::Instant> = HashMap::new();
+        let mut online_keys: HashMap<&str, std::time::Instant> = HashMap::new();
         for ps in self.peer_machines.values() {
-            let key = ps.access_key.clone();
-            if let Some(existing) = online_keys.get(&key) {
-                if ps.last_seen > *existing {
-                    online_keys.insert(key, ps.last_seen);
-                }
-            } else {
-                online_keys.insert(key, ps.last_seen);
-            }
+            let e = online_keys.entry(ps.access_key.as_str()).or_insert(ps.last_seen);
+            *e = (*e).max(ps.last_seen);
         }
-        
         let now = std::time::Instant::now();
-        let current_sys_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-
-        stats.iter().map(|(key, us)| {
-            let last_seen_unix = online_keys.get(key).map(|&instant| {
-                let diff = now.duration_since(instant).as_secs();
-                current_sys_time.saturating_sub(diff)
-            });
-            
-            UserStatsSnapshot {
-                access_key: key.clone(),
-                name: None,
-                bytes_up: us.bytes_up.load(Ordering::Relaxed),
-                bytes_down: us.bytes_down.load(Ordering::Relaxed),
-                connections: us.connections.load(Ordering::Relaxed),
-                limit_bytes: us.limit_bytes,
-                online: online_keys.contains_key(key),
-                last_seen: last_seen_unix,
-                expires_at: None,
-            }
-        }).collect()
+        snapshot_users(&self.user_stats, |key| online_keys.get(key).map(|&seen| now.duration_since(seen)))
     }
 
     /// Get or create stats entry for a user key.
@@ -428,44 +577,50 @@ impl Dispatcher {
     }
 
     pub fn on_datagram(&mut self, peer: SocketAddr, packet: Bytes) -> Result<DispatchOutcome> {
+        self.on_datagram_for(peer, packet, None)
+    }
+
+    /// `on_datagram` for a datagram another shard found to belong to `hint`,
+    /// a session of this one (`shards::Control::Datagram`): it came from an
+    /// address the session had not used. It is checked as one from the
+    /// session's own address would be.
+    pub fn on_datagram_for(&mut self, peer: SocketAddr, packet: Bytes, hint: Option<u32>) -> Result<DispatchOutcome> {
         if packet.len() < 4 {
             return Ok(DispatchOutcome::Unauthorized);
         }
 
         let mut session_id_opt = None;
 
-        if let Some(&sid) = self.addr_to_session.get(&peer) {
+        if let Some(sid) = hint.or_else(|| self.addr_to_session.get(&peer).copied()) {
             if let Some(peer_state) = self.peer_machines.get(&sid) {
-                let mut header = [0u8; 12];
-                if packet.len() >= 12 {
-                    header.copy_from_slice(&packet[0..12]);
-                    let ciphertext = &packet[12..];
-                    ostp_core::crypto::deobfuscate_header_inplace(&mut header, ciphertext, &peer_state.obfuscation_key, false);
-                    let candidate_sid = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-                    if candidate_sid == sid {
-                        session_id_opt = Some(sid);
-                    }
+                if header_names(&packet, sid, &peer_state.obfuscation_key) {
+                    session_id_opt = Some(sid);
                 }
             }
         }
 
         if session_id_opt.is_none() {
             // Rate-limited per source: each scan is one HMAC per session.
-            if self.roaming.admit(peer.ip()) {
-
-                // Try seamless roaming over all peers
-                for (&sid, peer_state) in &self.peer_machines {
-                    if packet.len() >= 12 {
-                        let mut header = [0u8; 12];
-                        header.copy_from_slice(&packet[0..12]);
-                        let ciphertext = &packet[12..];
-                        ostp_core::crypto::deobfuscate_header_inplace(&mut header, ciphertext, &peer_state.obfuscation_key, false);
-                        let candidate_sid = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-                        if candidate_sid == sid {
-                            session_id_opt = Some(sid);
-                            break;
-                        }
+            let admitted = self.shared.gates.lock().unwrap_or_else(|e| e.into_inner()).roaming.admit(peer.ip());
+            if admitted {
+                // Try seamless roaming over all sessions of the server.
+                let found = self
+                    .shared
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .sessions
+                    .iter()
+                    .find(|&(&sid, r)| header_names(&packet, sid, &r.obfuscation_key))
+                    .map(|(&sid, r)| (sid, r.shard));
+                match found {
+                    Some((sid, shard)) if shard == self.shard => session_id_opt = Some(sid),
+                    // Another shard's session: it decides, as for any of its datagrams.
+                    Some((sid, shard)) => {
+                        self.shared.control(shard, crate::shards::Control::Datagram { peer, packet, sid });
+                        return Ok(DispatchOutcome::Forwarded);
                     }
+                    None => {}
                 }
             }
         }
@@ -494,6 +649,7 @@ impl Dispatcher {
                 }
             }
 
+            let epoch = self.shared.epoch;
             if let Some(peer_state) = self.peer_machines.get_mut(&session_id) {
                 // Track inbound bytes per user
                 let key = peer_state.access_key.clone();
@@ -519,24 +675,32 @@ impl Dispatcher {
                 // responses go to the address the session is actually on.
                 let highest_after = peer_state.machine.highest_authenticated_recv_nonce();
                 let raised_highest = highest_after.is_some() && highest_after != highest_before;
+                let mut vacated = None;
                 if peer_state.last_addr != peer && raised_highest {
                     crate::logs::roamed(session_id, peer_state.last_addr, peer);
                     if self.addr_to_session.get(&peer_state.last_addr) == Some(&session_id) {
                         self.addr_to_session.remove(&peer_state.last_addr);
+                        vacated = Some(peer_state.last_addr);
                         if self.vacated.len() < MAX_VACATED {
                             self.vacated.push((peer_state.last_addr, std::time::Instant::now()));
                         }
                     }
                     peer_state.last_addr = peer;
                     self.addr_to_session.insert(peer, session_id);
-                    self.trials.mark_known(peer.ip());
-                    self.roaming.mark_known(peer.ip());
+                    self.shared.routes.set(peer, self.shard);
+                    {
+                        let mut gates = self.shared.gates.lock().unwrap_or_else(|e| e.into_inner());
+                        gates.trials.mark_known(peer.ip());
+                        gates.roaming.mark_known(peer.ip());
+                    }
                     // What the server learned about the old path does not
                     // describe the new one, as on the client's side of a move.
                     peer_state.machine.on_path_change();
                 }
                 if peer_state.last_addr == peer {
-                    peer_state.last_seen = std::time::Instant::now();
+                    let now = std::time::Instant::now();
+                    peer_state.last_seen = now;
+                    peer_state.seen.store(now.saturating_duration_since(epoch).as_millis() as u64, Ordering::Relaxed);
                 }
                 let reply_addr = peer_state.last_addr;
 
@@ -573,6 +737,10 @@ impl Dispatcher {
 
                 collect_action(action, session_id, &mut responses, &mut app_payloads, &mut datagrams, &mut resets);
 
+                if let Some(old) = vacated {
+                    self.release_addr(old);
+                }
+
                 return Ok(DispatchOutcome::Accepted {
                     responses,
                     app_payloads,
@@ -588,7 +756,7 @@ impl Dispatcher {
         if !self.closing.is_empty() && self.feed_closing(peer, &packet) {
             return Ok(DispatchOutcome::Junk);
         }
-        if self.closing_only {
+        if self.shared.stopping().is_some() {
             return Ok(DispatchOutcome::Unauthorized);
         }
 
@@ -596,7 +764,7 @@ impl Dispatcher {
         // Gate it behind a token bucket so a garbage/spoofed-source flood cannot
         // force unbounded per-packet crypto work. Existing sessions (fast path
         // above) and roaming are unaffected. Regenerate at TRIAL_RATE/sec.
-        if !self.trials.admit(peer.ip()) {
+        if !self.shared.gates.lock().unwrap_or_else(|e| e.into_inner()).trials.admit(peer.ip()) {
             // Out of budget: drop silently (no response, no state, no log spam).
             return Ok(DispatchOutcome::Unauthorized);
         }
@@ -631,14 +799,14 @@ impl Dispatcher {
                 // padding is not authenticated, so a damaged copy that was
                 // accepted must not hide the clean one, and a resend sealed
                 // anew (other nonce, other padding) is the same handshake.
-                if let Some((_, reply, first_from)) = self.hs_replies.get(&hash) {
-                    // From anywhere else it is a replay: silence, as for
-                    // anything this server cannot verify.
-                    if *first_from != peer {
-                        return Ok(DispatchOutcome::Junk);
-                    }
+                // The reply is encrypted to the client's ephemeral key, so
+                // resending it to someone who replays a captured handshake
+                // gives them nothing. Kept as long as the replay cache keeps
+                // the handshake.
+                let cached = self.shared.replay.lock().unwrap_or_else(|e| e.into_inner()).hs_replies.get(&hash).map(|(_, r, first_from)| (r.clone(), *first_from));
+                if let Some(reply) = cached {
                     return Ok(DispatchOutcome::Accepted {
-                        responses: vec![reply.clone()],
+                        responses: vec![reply],
                         app_payloads: Vec::new(),
                         datagrams: Vec::new(),
                         resets: Vec::new(),
@@ -695,181 +863,281 @@ impl Dispatcher {
                 Err(_) => continue,
             };
 
-            if let ProtocolAction::HandshakePayload(payload, response_opt) = action {
-                if payload.len() >= 12 {
-                    let mut ts_bytes = [0_u8; 8];
-                    ts_bytes.copy_from_slice(&payload[..8]);
-                    let ts = u64::from_be_bytes(ts_bytes);
+            let ProtocolAction::HandshakePayload(payload, response_opt) = action else { continue };
+            if payload.len() < 12 {
+                continue;
+            }
+            let mut ts_bytes = [0_u8; 8];
+            ts_bytes.copy_from_slice(&payload[..8]);
+            let ts = u64::from_be_bytes(ts_bytes);
 
-                    let mut sid_bytes = [0_u8; 4];
-                    sid_bytes.copy_from_slice(&payload[8..12]);
-                    let sid_from_payload = u32::from_be_bytes(sid_bytes);
+            let mut sid_bytes = [0_u8; 4];
+            sid_bytes.copy_from_slice(&payload[8..12]);
+            let sid_from_payload = u32::from_be_bytes(sid_bytes);
 
-                    if sid_from_payload != candidate_session_id {
-                        continue;
-                    }
+            if sid_from_payload != candidate_session_id {
+                continue;
+            }
 
-                    let key_bytes = &payload[12..];
-                    if let Ok(key_from_payload) = std::str::from_utf8(key_bytes) {
-                        // The key embedded in the payload must match the candidate key we decoded with
-                        if key_from_payload != candidate_key {
-                            continue;
+            let key_bytes = &payload[12..];
+            let Ok(key_from_payload) = std::str::from_utf8(key_bytes) else { continue };
+            // The key embedded in the payload must match the candidate key we decoded with
+            if key_from_payload != candidate_key {
+                continue;
+            }
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            // ts is attacker-chosen: a signed subtraction overflows for
+            // far-off values and the wrapped result can look small.
+            let drift = now.abs_diff(ts);
+            if drift > 300 {
+                crate::logs::handshake_drift(drift, peer);
+                continue;
+            }
+
+            // From here to the new session's entry in the registry, the
+            // checks and the changes are one step for the whole server:
+            // two shards cannot both take the last slot, or both accept
+            // one handshake. Sessions to drop are collected and dropped
+            // after the locks are let go (their shards may be others).
+            let mut drops: Vec<(u32, usize, u64, Option<CloseReason>)> = Vec::new();
+            let admitted = {
+                let mut replay = self.shared.replay.lock().unwrap_or_else(|e| e.into_inner());
+                if replay.cache.contains_key(&payload[..]) {
+                    continue;
+                }
+                if replay.cache.len() >= REPLAY_CACHE_MAX {
+                    // Don't globally reject new handshakes when full —
+                    // that would let one flooding key-holder deny
+                    // service to everyone. Reclaim space instead:
+                    // first drop entries already past the drift
+                    // window, then, if still full, evict the single
+                    // oldest. A replay is still caught because it can
+                    // only be accepted while within the 300s drift
+                    // window, and an entry that young is never the
+                    // one evicted before the cache genuinely holds
+                    // 50k sub-300s handshakes.
+                    replay.cache.retain(|_, &mut cached_ts| now.abs_diff(cached_ts) <= 300);
+                    if replay.cache.len() >= REPLAY_CACHE_MAX {
+                        if let Some(oldest) = replay.cache.iter().min_by_key(|(_, &ts)| ts).map(|(k, _)| k.clone()) {
+                            replay.cache.remove(&oldest);
                         }
-
-                        let now = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs();
-
-                        // ts is attacker-chosen: a signed subtraction overflows for
-                        // far-off values and the wrapped result can look small.
-                        let drift = now.abs_diff(ts);
-                        if drift > 300 {
-                            crate::logs::handshake_drift(drift, peer);
-                            continue;
-                        }
-
-                        if !self.replay_cache.contains_key(&payload.to_vec()) {
-                            if self.replay_cache.len() >= REPLAY_CACHE_MAX {
-                                // Don't globally reject new handshakes when full —
-                                // that would let one flooding key-holder deny
-                                // service to everyone. Reclaim space instead:
-                                // first drop entries already past the drift
-                                // window, then, if still full, evict the single
-                                // oldest. A replay is still caught because it can
-                                // only be accepted while within the 300s drift
-                                // window, and an entry that young is never the
-                                // one evicted before the cache genuinely holds
-                                // 50k sub-300s handshakes.
-                                self.replay_cache.retain(|_, &mut cached_ts| {
-                                    now.abs_diff(cached_ts) <= 300
-                                });
-                                if self.replay_cache.len() >= REPLAY_CACHE_MAX {
-                                    if let Some(oldest) = self.replay_cache
-                                        .iter()
-                                        .min_by_key(|(_, &ts)| ts)
-                                        .map(|(k, _)| k.clone())
-                                    {
-                                        self.replay_cache.remove(&oldest);
-                                    }
-                                    tracing::warn!("Replay cache full ({} entries), evicting oldest", REPLAY_CACHE_MAX);
-                                }
-                            }
-                            if self.peer_machines.len() >= MAX_SESSIONS {
-                                crate::logs::max_sessions(MAX_SESSIONS, peer);
-                                return Ok(DispatchOutcome::Unauthorized);
-                            }
-
-                            self.replay_cache.insert(payload.to_vec(), ts);
-
-                            // The session id is the client's choice. Inserting over a
-                            // live id would silently replace another user's session
-                            // (and skip its counter); only the same key may reuse one.
-                            if let Some(existing) = self.peer_machines.get(&candidate_session_id) {
-                                if existing.access_key != candidate_key {
-                                    return Ok(DispatchOutcome::Unauthorized);
-                                }
-                                self.drop_session(candidate_session_id);
-                            }
-
-                            // An expired key: a v5 client is refused as for a used-up
-                            // limit; a v6 one gets its session and at once a
-                            // `Close(KeyExpired)`, so the reason reaches it only
-                            // inside the authenticated tunnel. It takes no slot
-                            // from the key's other sessions.
-                            let expired = self
-                                .access_keys
-                                .read()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(&candidate_key)
-                                .is_some_and(|m| m.is_expired(now));
-                            if expired && !is_v6 {
-                                crate::logs::key_expired(&key_fp(&candidate_key), peer);
-                                return Ok(DispatchOutcome::Unauthorized);
-                            }
-
-                            // This key's oldest session makes room.
-                            let mine: Vec<(u32, std::time::Instant)> = self
-                                .peer_machines
-                                .iter()
-                                .filter(|(_, ps)| ps.access_key == candidate_key)
-                                .map(|(&sid, ps)| (sid, ps.last_seen))
-                                .collect();
-                            if !expired && mine.len() >= MAX_SESSIONS_PER_KEY {
-                                if let Some(&(oldest, _)) = mine.iter().min_by_key(|(_, seen)| *seen) {
-                                    tracing::info!("Key {} has {} sessions, dropping the oldest ({})", key_fp(&candidate_key), mine.len(), oldest);
-                                    self.drop_session_with(oldest, CloseReason::TooManySessions);
-                                }
-                            }
-
-                            machine.set_session_keys(candidate_session_id, secrets.obfuscation_key);
-
-                            let user_stats = self.get_or_create_user_stats(&candidate_key);
-
-                            // Check traffic limit before accepting
-                            if user_stats.is_over_limit() {
-                                crate::logs::over_limit(&key_fp(&candidate_key), peer);
-                                return Ok(DispatchOutcome::Unauthorized);
-                            }
-
-                            self.peer_machines.insert(candidate_session_id, PeerState {
-                                machine,
-                                last_addr: peer,
-                                obfuscation_key: secrets.obfuscation_key,
-                                last_seen: std::time::Instant::now(),
-                                access_key: candidate_key.clone(),
-                                flow_control: false,
-                                streams: ostp_core::streams::StreamIds::new(ostp_core::streams::Side::Server),
-                                last_info: None,
-                            });
-                            self.addr_to_session.insert(peer, candidate_session_id);
-                            // The id belonged to a session dropped since the
-                            // last tick (replaced just above, or ended): the
-                            // tick would not report it any more, since the id
-                            // is live again, and the old session's streams
-                            // would keep writing into this one. The server
-                            // loop closes them before anything else arrives.
-                            if self.dropped.contains(&candidate_session_id) && !self.replaced.contains(&candidate_session_id) {
-                                self.replaced.push(candidate_session_id);
-                            }
-                            user_stats.connections.fetch_add(1, Ordering::Relaxed);
-                            self.trials.mark_known(peer.ip());
-                            self.roaming.mark_known(peer.ip());
-
-                            crate::logs::new_session(candidate_session_id, peer, is_v6, self.peer_machines.len(), self.replay_cache.len());
-
-                            if let (Some(hash), Some(reply)) = (noise_hash, response_opt.as_ref()) {
-                                if self.hs_replies.len() >= REPLAY_CACHE_MAX {
-                                    self.hs_replies.retain(|_, (cached_ts, _, _)| now.abs_diff(*cached_ts) <= 300);
-                                }
-                                // Still full: this reply is not kept, and a lost
-                                // one costs that client a new handshake.
-                                if self.hs_replies.len() < REPLAY_CACHE_MAX {
-                                    self.hs_replies.insert(hash, (ts, reply.clone(), peer));
-                                }
-                            }
-
-                            // The handshake reply goes out now, the `Close` with
-                            // the next tick, after it.
-                            if expired {
-                                crate::logs::key_expired(&key_fp(&candidate_key), peer);
-                                self.drop_session_with(candidate_session_id, CloseReason::KeyExpired);
-                            }
-
-                            return Ok(DispatchOutcome::Accepted {
-                                responses: response_opt.into_iter().collect(),
-                                app_payloads: Vec::new(),
-                                datagrams: Vec::new(),
-                                resets: Vec::new(),
-                                peer_addr: peer,
-                            });
-                        }
+                        tracing::warn!("Replay cache full ({} entries), evicting oldest", REPLAY_CACHE_MAX);
                     }
                 }
+                let mut registry = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
+                if registry.sessions.len() >= MAX_SESSIONS {
+                    crate::logs::max_sessions(MAX_SESSIONS, peer);
+                    return Ok(DispatchOutcome::Unauthorized);
+                }
+
+                replay.cache.insert(payload.to_vec(), ts);
+
+                // The session id is the client's choice. Inserting over a
+                // live id would silently replace another user's session
+                // (and skip its counter); only the same key may reuse one.
+                if let Some(existing) = registry.sessions.get(&candidate_session_id) {
+                    if existing.access_key != candidate_key {
+                        return Ok(DispatchOutcome::Unauthorized);
+                    }
+                    let (shard, token) = (existing.shard, existing.token);
+                    registry.remove(candidate_session_id, token);
+                    drops.push((candidate_session_id, shard, token, None));
+                }
+
+                // An expired key: a v5 client is refused as for a used-up
+                // limit; a v6 one gets its session and at once a
+                // `Close(KeyExpired)`, so the reason reaches it only
+                // inside the authenticated tunnel. It takes no slot
+                // from the key's other sessions.
+                let expired = self
+                    .access_keys
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&candidate_key)
+                    .is_some_and(|m| m.is_expired(now));
+                if expired && !is_v6 {
+                    crate::logs::key_expired(&key_fp(&candidate_key), peer);
+                    None
+                } else {
+                    // This key's oldest session makes room.
+                    let mine: Vec<(u32, usize, u64, u64)> = registry
+                        .sessions
+                        .iter()
+                        .filter(|(_, r)| r.access_key == candidate_key)
+                        .map(|(&sid, r)| (sid, r.shard, r.token, r.seen.load(Ordering::Relaxed)))
+                        .collect();
+                    if !expired && mine.len() >= MAX_SESSIONS_PER_KEY {
+                        if let Some(&(oldest, shard, token, _)) = mine.iter().min_by_key(|(_, _, _, seen)| *seen) {
+                            tracing::info!("Key {} has {} sessions, dropping the oldest ({})", key_fp(&candidate_key), mine.len(), oldest);
+                            registry.remove(oldest, token);
+                            drops.push((oldest, shard, token, Some(CloseReason::TooManySessions)));
+                        }
+                    }
+
+                    let user_stats = self.get_or_create_user_stats(&candidate_key);
+                    // Check traffic limit before accepting
+                    if user_stats.is_over_limit() {
+                        crate::logs::over_limit(&key_fp(&candidate_key), peer);
+                        None
+                    } else {
+                        // The new session goes to the shard with the fewest
+                        // (this one on a tie). An expired key's session ends
+                        // at once: it stays here.
+                        let target = if expired {
+                            self.shard
+                        } else {
+                            let mine = registry.per_shard[self.shard];
+                            registry
+                                .per_shard
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|&(i, &n)| (n, i != self.shard))
+                                .filter(|&(_, &n)| n < mine)
+                                .map_or(self.shard, |(i, _)| i)
+                        };
+                        let token = self.shared.next_token.fetch_add(1, Ordering::Relaxed);
+                        let seen = Arc::new(AtomicU64::new(self.shared.millis(std::time::Instant::now())));
+                        registry.sessions.insert(
+                            candidate_session_id,
+                            Registered {
+                                shard: target,
+                                token,
+                                access_key: candidate_key.clone(),
+                                obfuscation_key: secrets.obfuscation_key,
+                                seen: seen.clone(),
+                            },
+                        );
+                        registry.per_shard[target] += 1;
+                        if let (Some(hash), Some(reply)) = (noise_hash, response_opt.as_ref()) {
+                            if replay.hs_replies.len() >= REPLAY_CACHE_MAX {
+                                replay.hs_replies.retain(|_, (cached_ts, _, _)| now.abs_diff(*cached_ts) <= 300);
+                            }
+                            // Still full: this reply is not kept, and a lost
+                            // one costs that client a new handshake.
+                            if replay.hs_replies.len() < REPLAY_CACHE_MAX {
+                                replay.hs_replies.insert(hash, (ts, reply.clone(), peer));
+                            }
+                        }
+                        Some((target, token, seen, expired, user_stats, registry.sessions.len(), replay.cache.len()))
+                    }
+                }
+            };
+
+            for (sid, shard, token, reason) in drops {
+                if shard == self.shard {
+                    self.drop_if(sid, token, reason);
+                } else {
+                    self.shared.control(shard, crate::shards::Control::Drop { sid, token, reason });
+                }
             }
+            let Some((target, token, seen, expired, user_stats, sessions, replays)) = admitted else {
+                return Ok(DispatchOutcome::Unauthorized);
+            };
+
+            machine.set_session_keys(candidate_session_id, secrets.obfuscation_key);
+            let state = PeerState {
+                machine,
+                token,
+                seen,
+                last_addr: peer,
+                obfuscation_key: secrets.obfuscation_key,
+                last_seen: std::time::Instant::now(),
+                access_key: candidate_key.clone(),
+                flow_control: false,
+                streams: ostp_core::streams::StreamIds::new(ostp_core::streams::Side::Server),
+                last_info: None,
+            };
+            user_stats.connections.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut gates = self.shared.gates.lock().unwrap_or_else(|e| e.into_inner());
+                gates.trials.mark_known(peer.ip());
+                gates.roaming.mark_known(peer.ip());
+            }
+            if target == self.shard {
+                self.install(candidate_session_id, state);
+            } else {
+                // Handed over before the address points there and before
+                // the client is answered: the new shard has the session
+                // before any datagram of it.
+                self.shared.control(target, crate::shards::Control::Adopt(Box::new(Adopted { sid: candidate_session_id, state })));
+                self.shared.routes.set(peer, target);
+            }
+
+            crate::logs::new_session(candidate_session_id, peer, is_v6, sessions, replays);
+
+            // The handshake reply goes out now, the `Close` with
+            // the next tick, after it.
+            if expired {
+                crate::logs::key_expired(&key_fp(&candidate_key), peer);
+                self.drop_session_with(candidate_session_id, CloseReason::KeyExpired);
+            }
+
+            return Ok(DispatchOutcome::Accepted {
+                responses: response_opt.into_iter().collect(),
+                app_payloads: Vec::new(),
+                datagrams: Vec::new(),
+                resets: Vec::new(),
+                peer_addr: peer,
+            });
         }
 
         Ok(DispatchOutcome::Unauthorized)
+    }
+
+    /// A session of this shard from now on (its handshake was just accepted).
+    fn install(&mut self, sid: u32, state: PeerState) {
+        let addr = state.last_addr;
+        self.peer_machines.insert(sid, state);
+        self.addr_to_session.insert(addr, sid);
+        self.shared.routes.set(addr, self.shard);
+        // The id belonged to a session dropped since the
+        // last tick (replaced just above, or ended): the
+        // tick would not report it any more, since the id
+        // is live again, and the old session's streams
+        // would keep writing into this one. The server
+        // loop closes them before anything else arrives.
+        if self.dropped.contains(&sid) && !self.replaced.contains(&sid) {
+            self.replaced.push(sid);
+        }
+    }
+
+    /// A session whose handshake another shard accepted.
+    pub fn adopt(&mut self, adopted: Adopted) {
+        let Adopted { sid, state } = adopted;
+        // The registry gave the id to this session; anything left under it
+        // here is an older one.
+        if self.peer_machines.contains_key(&sid) {
+            self.drop_session(sid);
+        }
+        self.install(sid, state);
+        // It arrived while the server was stopping: it is told too.
+        if let Some(reason) = self.shared.stopping() {
+            self.drop_session_with(sid, reason);
+        }
+    }
+
+    /// Drops the session `sid` if it is still the one `token` names.
+    pub fn drop_if(&mut self, sid: u32, token: u64, reason: Option<CloseReason>) {
+        if self.peer_machines.get(&sid).is_some_and(|ps| ps.token == token) {
+            match reason {
+                Some(reason) => self.drop_session_with(sid, reason),
+                None => self.drop_session(sid),
+            }
+        }
+    }
+
+    /// No session of this shard uses `addr` any more (live or being sent a
+    /// `Close`): its datagrams need not come here.
+    fn release_addr(&mut self, addr: SocketAddr) {
+        if self.shared.shards() == 1 || self.addr_to_session.contains_key(&addr) || self.closing.values().any(|c| c.addr == addr) {
+            return;
+        }
+        self.shared.routes.clear(addr, self.shard);
     }
 
     /// Whether the streams of this session have flow-control windows: always
@@ -1047,20 +1315,28 @@ impl Dispatcher {
         let housekeeping = self.last_housekeeping.map_or(true, |last| now.duration_since(last) >= HOUSEKEEPING_INTERVAL);
         if housekeeping {
             self.last_housekeeping = Some(now);
-            // Purge expired handshakes from replay cache (older than 5 min drift allowance)
+            // Purge expired handshakes from replay cache (older than 5 min
+            // drift allowance): once a second for the server, whichever
+            // shard comes first.
             let current_sys_time = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
-            self.replay_cache.retain(|_, &mut ts| current_sys_time.abs_diff(ts) <= 300);
-            self.hs_replies.retain(|_, (ts, _, _)| current_sys_time.abs_diff(*ts) <= 300);
+            {
+                let mut replay = self.shared.replay.lock().unwrap_or_else(|e| e.into_inner());
+                if replay.last_purge.map_or(true, |last| now.saturating_duration_since(last) >= HOUSEKEEPING_INTERVAL) {
+                    replay.last_purge = Some(now);
+                    replay.cache.retain(|_, &mut ts| current_sys_time.abs_diff(ts) <= 300);
+                    replay.hs_replies.retain(|_, (ts, _, _)| current_sys_time.abs_diff(*ts) <= 300);
+                }
+            }
 
             // Drop cached secrets/junk-markers for keys that have been deleted, so the
             // caches can't grow without bound as keys churn.
             let keys = self.access_keys.read().unwrap_or_else(|e| e.into_inner());
             self.secrets_cache.retain(|k, _| keys.contains_key(k));
             self.junk_cache.retain(|k, _| keys.contains_key(k));
-            self.stream_limits.retain(|k, _| keys.contains_key(k));
+            self.shared.stream_limits.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| keys.contains_key(k));
         }
 
         let mut dropped_earlier = std::mem::take(&mut self.dropped);
@@ -1150,7 +1426,9 @@ impl Dispatcher {
             }
         }
         for sid in finished {
-            self.closing.remove(&sid);
+            if let Some(c) = self.closing.remove(&sid) {
+                self.release_addr(c.addr);
+            }
         }
 
         // Drive ticks for remaining active sessions
@@ -1197,7 +1475,10 @@ impl Dispatcher {
     pub fn stream_permit(&mut self, session_id: u32) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let key = self.peer_machines.get(&session_id)?.access_key.clone();
         let sem = self
+            .shared
             .stream_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .entry(key)
             .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_KEY)))
             .clone();
@@ -1207,7 +1488,9 @@ impl Dispatcher {
     /// Forgets the session without a word to the client (it is gone, idle,
     /// closed by itself, or a v5 one).
     pub fn drop_session(&mut self, session_id: u32) {
-        let _ = self.remove_session(session_id);
+        if let Some(state) = self.remove_session(session_id) {
+            self.release_addr(state.last_addr);
+        }
     }
 
     /// Forgets the session and, if it is an established v6 one, tells the
@@ -1216,9 +1499,14 @@ impl Dispatcher {
     /// session gets nothing, as before.
     pub fn drop_session_with(&mut self, session_id: u32, reason: CloseReason) {
         let Some(mut state) = self.remove_session(session_id) else { return };
-        if !state.machine.is_v6() {
-            return;
+        let addr = state.last_addr;
+        if state.machine.is_v6() {
+            self.close_with(session_id, state, reason);
         }
+        self.release_addr(addr);
+    }
+
+    fn close_with(&mut self, session_id: u32, mut state: PeerState, reason: CloseReason) {
         if let Ok(ProtocolAction::SendDatagram(frame)) = state.machine.on_event(OstpEvent::CloseWith(reason, String::new())) {
             self.pending_frames.push((frame, state.last_addr));
             if self.closing.len() < MAX_CLOSING {
@@ -1239,7 +1527,7 @@ impl Dispatcher {
     /// here on no new session is accepted. The frames go out with the next
     /// ticks, which the caller keeps running for a moment (`closing_pending`).
     pub fn close_all(&mut self, reason: CloseReason) {
-        self.closing_only = true;
+        self.shared.stopping.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(reason);
         let sids: Vec<u32> = self.peer_machines.keys().copied().collect();
         for sid in sids {
             self.drop_session_with(sid, reason);
@@ -1284,6 +1572,7 @@ impl Dispatcher {
             self.addr_to_session.remove(&state.last_addr);
         }
         self.dropped.push(session_id);
+        self.shared.registry.lock().unwrap_or_else(|e| e.into_inner()).remove(session_id, state.token);
         let stats = self.get_or_create_user_stats(&state.access_key);
         let _ = stats.connections.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
         Some(state)
@@ -1614,7 +1903,7 @@ mod roaming_tests {
     /// reply comes back, the session is not created twice, and the reply
     /// still completes the client's handshake.
     #[test]
-    fn a_repeated_v6_handshake_gets_the_same_reply_only_from_its_address() {
+    fn a_repeated_v6_handshake_gets_the_same_reply() {
         let (private, public) = ostp_core::crypto::noise::generate_server_key();
         let mut dispatcher = new_dispatcher();
         dispatcher.set_wire_versions(Some(private), false);
@@ -1624,11 +1913,16 @@ mod roaming_tests {
         let again = accepted_reply(dispatcher.on_datagram(home, msg1.clone()).unwrap()).expect("answered again");
         assert_eq!(first, again);
         assert_eq!(dispatcher.active_sessions(), 1);
-        // From another address it is a replay (a censor copied the client's
-        // first datagram to see whether a server answers here): silence. A
-        // client whose NAT mapping changed mid-handshake makes a new one.
+        // From another address too (the client's NAT mapping changed): the
+        // answer goes there, the session stays where it was.
         let elsewhere = addr("198.51.100.9:5000");
-        assert!(matches!(dispatcher.on_datagram(elsewhere, msg1).unwrap(), DispatchOutcome::Junk));
+        match dispatcher.on_datagram(elsewhere, msg1).unwrap() {
+            DispatchOutcome::Accepted { responses, peer_addr, .. } => {
+                assert_eq!(responses, vec![first.clone()]);
+                assert_eq!(peer_addr, elsewhere);
+            }
+            _ => panic!("no answer to the repeated handshake"),
+        }
         assert_eq!(dispatcher.active_sessions(), 1);
         client.on_event(OstpEvent::Inbound(again)).unwrap();
         assert_eq!(client.state(), OstpState::Established);
