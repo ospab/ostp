@@ -137,10 +137,12 @@ pub struct Dispatcher {
     /// with the handshake's timestamp. A client whose reply was lost sends the
     /// handshake again; it gets the same reply instead of silence (the replay
     /// check would drop it). Kept as long as the replay
-    /// cache keeps the handshake. The reply is encrypted to the client's
-    /// ephemeral key, so resending it to someone who replays a captured
-    /// handshake gives them nothing.
-    hs_replies: HashMap<[u8; 32], (u64, Bytes)>,
+    /// cache keeps the handshake. The reply goes only to the address the
+    /// handshake first came from: its content is useless to anyone else (it
+    /// is encrypted to the client's ephemeral key), but that a reply comes at
+    /// all told a censor who replayed a captured handshake from its own
+    /// address that an OSTP server listens here.
+    hs_replies: HashMap<[u8; 32], (u64, Bytes, SocketAddr)>,
     /// Streams the core reset on a tick (this side gave up on a frame), for the
     /// server loop to close their targets; see `take_resets`.
     pending_resets: Vec<(u32, u32)>,
@@ -629,7 +631,12 @@ impl Dispatcher {
                 // padding is not authenticated, so a damaged copy that was
                 // accepted must not hide the clean one, and a resend sealed
                 // anew (other nonce, other padding) is the same handshake.
-                if let Some((_, reply)) = self.hs_replies.get(&hash) {
+                if let Some((_, reply, first_from)) = self.hs_replies.get(&hash) {
+                    // From anywhere else it is a replay: silence, as for
+                    // anything this server cannot verify.
+                    if *first_from != peer {
+                        return Ok(DispatchOutcome::Junk);
+                    }
                     return Ok(DispatchOutcome::Accepted {
                         responses: vec![reply.clone()],
                         app_payloads: Vec::new(),
@@ -833,12 +840,12 @@ impl Dispatcher {
 
                             if let (Some(hash), Some(reply)) = (noise_hash, response_opt.as_ref()) {
                                 if self.hs_replies.len() >= REPLAY_CACHE_MAX {
-                                    self.hs_replies.retain(|_, (cached_ts, _)| now.abs_diff(*cached_ts) <= 300);
+                                    self.hs_replies.retain(|_, (cached_ts, _, _)| now.abs_diff(*cached_ts) <= 300);
                                 }
                                 // Still full: this reply is not kept, and a lost
                                 // one costs that client a new handshake.
                                 if self.hs_replies.len() < REPLAY_CACHE_MAX {
-                                    self.hs_replies.insert(hash, (ts, reply.clone()));
+                                    self.hs_replies.insert(hash, (ts, reply.clone(), peer));
                                 }
                             }
 
@@ -1046,7 +1053,7 @@ impl Dispatcher {
                 .unwrap_or_default()
                 .as_secs();
             self.replay_cache.retain(|_, &mut ts| current_sys_time.abs_diff(ts) <= 300);
-            self.hs_replies.retain(|_, (ts, _)| current_sys_time.abs_diff(*ts) <= 300);
+            self.hs_replies.retain(|_, (ts, _, _)| current_sys_time.abs_diff(*ts) <= 300);
 
             // Drop cached secrets/junk-markers for keys that have been deleted, so the
             // caches can't grow without bound as keys churn.
@@ -1607,7 +1614,7 @@ mod roaming_tests {
     /// reply comes back, the session is not created twice, and the reply
     /// still completes the client's handshake.
     #[test]
-    fn a_repeated_v6_handshake_gets_the_same_reply() {
+    fn a_repeated_v6_handshake_gets_the_same_reply_only_from_its_address() {
         let (private, public) = ostp_core::crypto::noise::generate_server_key();
         let mut dispatcher = new_dispatcher();
         dispatcher.set_wire_versions(Some(private), false);
@@ -1617,16 +1624,11 @@ mod roaming_tests {
         let again = accepted_reply(dispatcher.on_datagram(home, msg1.clone()).unwrap()).expect("answered again");
         assert_eq!(first, again);
         assert_eq!(dispatcher.active_sessions(), 1);
-        // From another address too (the client's NAT mapping changed): the
-        // answer goes there, the session stays where it was.
+        // From another address it is a replay (a censor copied the client's
+        // first datagram to see whether a server answers here): silence. A
+        // client whose NAT mapping changed mid-handshake makes a new one.
         let elsewhere = addr("198.51.100.9:5000");
-        match dispatcher.on_datagram(elsewhere, msg1).unwrap() {
-            DispatchOutcome::Accepted { responses, peer_addr, .. } => {
-                assert_eq!(responses, vec![first.clone()]);
-                assert_eq!(peer_addr, elsewhere);
-            }
-            _ => panic!("no answer to the repeated handshake"),
-        }
+        assert!(matches!(dispatcher.on_datagram(elsewhere, msg1).unwrap(), DispatchOutcome::Junk));
         assert_eq!(dispatcher.active_sessions(), 1);
         client.on_event(OstpEvent::Inbound(again)).unwrap();
         assert_eq!(client.state(), OstpState::Established);

@@ -8,6 +8,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Security
+- A repeated first handshake message no longer reveals the server. To spare a client whose reply was lost a second session, the server kept its reply for 300 s and sent it to whoever repeated the handshake, from any address. A censor that copied a client's first datagram could send it from its own address within those 5 minutes and get an answer: confirmation that an OSTP server listens there. The reply now goes only to the address the handshake first came from; from anywhere else the server stays silent, as for anything it cannot verify. A client whose NAT mapping changed in the middle of a handshake makes a new one. No change on the wire. Test: the repeat from the same address gets the same reply, from another address nothing.
+
 ### Changed
 - Documentation: one layout for the site that publishes it (docs.ospab.org/ostp): `docs/<lang>/` for the pages, the design notes of v6, WARP and carriers moved to `docs/<lang>/design/` as the history of the decisions, every page starts with the version it applies to, and the index is grouped into reference, guides, how it works, design history and development. The GitHub wiki is no longer part of the repository (it was a submodule); the documentation and the forum are on ospab.org.
 - Development: CI and the release no longer build the dead `ostp-control` panel (the panel is `ostp-server/panel`); three desktop-app commands nothing called (`get_config`, `get_autostart`, `list_running_processes`) and an unused function in `ostp-warp` are removed.
