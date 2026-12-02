@@ -8,7 +8,13 @@ One idle client is the probe: it sends a byte through the tunnel every 100 ms
 and times the echo, which is the delay a user's new request sees. The others
 download (or upload) as fast as they can.
 
-    sudo python3 loadtest.py <ostp-binary> [seconds]
+    sudo python3 loadtest.py <ostp-binary> [seconds] [suite]
+
+Suites: `base` is the 100 Mbit/s set above (1 and 10 clients, unchanged since
+the first run, so results stay comparable); `gbit` puts the path at 1 Gbit/s
+and runs 8 and 16 clients, to find where the server itself stops scaling;
+`all` (the default) runs both. With PERF=1 each `gbit` run also samples the
+server with `perf` for 10 s and prints where its time went.
 """
 import json
 import os
@@ -20,6 +26,8 @@ import time
 
 OSTP = os.path.abspath(sys.argv[1])
 SECONDS = int(sys.argv[2]) if len(sys.argv) > 2 else 60
+SUITE = sys.argv[3] if len(sys.argv) > 3 else "all"
+PERF = os.environ.get("PERF") == "1"
 SRV, CLI = "10.10.0.1", "10.10.0.2"
 DIR = "/tmp/ostp-bench"
 CLK = os.sysconf("SC_CLK_TCK")
@@ -31,6 +39,11 @@ def sh(cmd, check=True):
 
 def ns(name, args, **kw):
     return subprocess.Popen(["ip", "netns", "exec", name] + args, **kw)
+
+
+def set_rate(rate):
+    for n, dev in (("srv", "vs"), ("cli", "vc")):
+        sh(f"ip netns exec {n} tc qdisc change dev {dev} root netem delay 20ms rate {rate} limit 10000")
 
 
 def setup_net():
@@ -125,6 +138,34 @@ def cpu(pid):
     return (int(f[11]) + int(f[12])) / CLK
 
 
+def thread_cpu(pid):
+    """CPU seconds of each thread of the process, by thread id."""
+    out = {}
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            f = open(f"/proc/{pid}/task/{tid}/stat").read().rsplit(")", 1)[1].split()
+            out[tid] = (int(f[11]) + int(f[12])) / CLK
+        except OSError:
+            pass
+    return out
+
+
+def system_busy():
+    """(busy, total) jiffies of all CPUs."""
+    f = [int(x) for x in open("/proc/stat").readline().split()[1:]]
+    idle = f[3] + f[4]
+    return sum(f) - idle, sum(f)
+
+
+def perf_sample(pid, secs):
+    """Where the server's time goes: `perf` self time by symbol, top lines."""
+    data = f"{DIR}/perf.data"
+    sh(f"perf record -F 999 -p {pid} -o {data} -- sleep {secs}", False)
+    by_dso = sh(f"perf report -i {data} --no-children --sort dso --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -12", False)
+    by_sym = sh(f"perf report -i {data} --no-children --sort symbol --stdio 2>/dev/null | grep -v '^#' | grep -v '^$' | head -45", False)
+    return by_dso, by_sym
+
+
 def make_configs(n, carrier):
     os.makedirs(DIR, exist_ok=True)
     scfg = f"{DIR}/server.json"
@@ -147,7 +188,7 @@ def make_configs(n, carrier):
     return scfg, clients
 
 
-def run(carrier, load, n_load, seconds):
+def run(carrier, load, n_load, seconds, perf=False):
     scfg, ccfgs = make_configs(n_load + 1, carrier)
     procs = []
     try:
@@ -162,10 +203,16 @@ def run(carrier, load, n_load, seconds):
         time.sleep(5)  # five idle seconds first: the delay with no load
         ping = ns("cli", ["ping", "-i", "0.2", "-w", str(seconds - 6), SRV], stdout=subprocess.PIPE, text=True)
         c0, t0 = cpu(server.pid), time.time()
+        th0, sys0 = thread_cpu(server.pid), system_busy()
         workers = [ns("cli", ["python3", "-c", WORKER, load, str(1101 + i), str(seconds - 6)], stdout=subprocess.PIPE, text=True)
                    for i in range(n_load)]
+        profile = None
+        if PERF and perf:
+            time.sleep(min(8, seconds / 4))
+            profile = perf_sample(server.pid, 10)
         results = [json.loads(w.communicate(timeout=seconds + 60)[0] or '{"bytes":0,"errors":1}') for w in workers]
         c1, t1 = cpu(server.pid), time.time()
+        th1, sys1 = thread_cpu(server.pid), system_busy()
         pr = json.loads(probe.communicate(timeout=60)[0])
         ping_out = ping.communicate(timeout=30)[0]
         idle = [r for t, r in pr["rtts"] if t < 4.5]
@@ -185,6 +232,15 @@ def run(carrier, load, n_load, seconds):
         series = {}
         for t, r in pr["rtts"]:
             series.setdefault(int(t // 5) * 5, []).append(r)
+        threads = sorted((100 * (th1[t] - th0.get(t, 0)) / (t1 - t0) for t in th1), reverse=True)
+        busy_cpus = 100 * (sys1[0] - sys0[0]) / max(1, sys1[1] - sys0[1])
+        print(f"server threads (% of one core, busiest first): {[round(x) for x in threads if x >= 1]}; "
+              f"all CPUs of the runner {busy_cpus:.0f}% busy")
+        if profile:
+            print("perf, server time by object:")
+            print(profile[0])
+            print("perf, server time by symbol:")
+            print(profile[1])
         print("ping over time (second: median ms): " + ", ".join(f"{k}:{pct(v, 50):.0f}" for k, v in sorted(series.items())))
         sys.stdout.flush()
     finally:
@@ -197,11 +253,20 @@ def run(carrier, load, n_load, seconds):
 
 if __name__ == "__main__":
     setup_net()
-    print(f"path: 100 Mbit/s and 20 ms each way, buffer 10000 packets; {SECONDS} s per run; {os.cpu_count()} CPUs")
-    for carrier in ("udp", "uot"):
-        for load, count in (("down", 1), ("down", 10), ("up", 1), ("up", 10)):
+    suites = []
+    if SUITE in ("base", "all"):
+        suites.append(("100mbit", SECONDS, False, [(c, l, n) for c in ("udp", "uot")
+                                                    for l, n in (("down", 1), ("down", 10), ("up", 1), ("up", 10))]))
+    if SUITE in ("gbit", "all"):
+        suites.append(("1000mbit", max(30, SECONDS // 2), True,
+                       [("udp", "down", 8), ("udp", "down", 16), ("udp", "up", 8), ("udp", "up", 16),
+                        ("uot", "down", 8), ("uot", "up", 8)]))
+    for rate, secs, perf, scenarios in suites:
+        set_rate(rate)
+        print(f"\n# path: {rate[:-4]} Mbit/s and 20 ms each way, buffer 10000 packets; {secs} s per run; {os.cpu_count()} CPUs")
+        for carrier, load, count in scenarios:
             try:
-                run(carrier, load, count, SECONDS)
+                run(carrier, load, count, secs, perf)
             except Exception as e:  # one failed scenario must not hide the others
                 print(f"\n## {carrier.upper()} {count} x {load}: FAILED {e!r}")
                 print(sh(f"tail -15 {DIR}/server.log; tail -8 {DIR}/client0.log", False))
