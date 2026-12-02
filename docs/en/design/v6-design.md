@@ -38,7 +38,7 @@ Not done: the wirelab scenarios for v6 (this page does not claim they exist); a 
 -> psk, e, es                (first message, already encrypted to the server)
 <- e, ee
 ```
-The PSK is still derived from the access key (§6.2 of the specification), so the access key still authorizes a client and the static key authenticates the server. The client has no static key; this keeps the property that a client leaves nothing that identifies a device. A per-device static key (`IKpsk2`) was weighed for the device limit and rejected for now: it complicates issuing keys and costs anonymity; the limit can be built on sessions.
+The PSK is still derived from the access key (§4.2 of the specification), so the access key still authorizes a client and the static key authenticates the server. The client has no static key; this keeps the property that a client leaves nothing that identifies a device. A per-device static key (`IKpsk2`) was weighed for the device limit and rejected for now: it complicates issuing keys and costs anonymity; the limit can be built on sessions.
 
 ### 1.3 The handshake must look random
 Today the ephemeral X25519 key sits in clear at offset 6, and its top bit is always zero. With the on-curve test that is a fingerprint. In v6 the whole Noise message is XORed with a ChaCha20 stream before it is put on the wire; the stream key comes from the access key (a label of its own, `ostp v6 handshake mask`, with the direction mixed in) and a random 12-byte nonce sent in front. No Elligator is needed because the key never appears unmasked. The padding range stays key-derived.

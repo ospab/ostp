@@ -4,11 +4,11 @@ Applies to OSTP 0.5.0.
 
 Design notes, kept as the history of the decisions. What is implemented is described in the other pages and in the [specification](../specification.md).
 
-Status: draft. Of the carriers below only the two that existed before this page are implemented: plain UDP and UoT (TCP, optionally with TLS and an HTTP upgrade; section 1.1). `ws`, `quic`, `poll`, `webrtc` and `icmp` do not exist, there is no carrier interface yet (the client's `Transport` is still the two-variant enum), the link parser still knows only `udp` and `uot`, and subscriptions carry no minimum client version. What the code does for a reliable carrier today is in [specification.md](../specification.md) §9.1, §9.5, §9.8 and §9.9. This page is the look the owner asked for before any code: what a carrier is here, what each candidate costs and what is known about how censors treat it. Statements about censors are marked with a source number from the end of the page; what could not be sourced is marked `(unverified)`. Carriers come after the wire changes of [v6-design.md](v6-design.md) and do not change the handshake.
+Status: draft. Of the carriers below only the two that existed before this page are implemented: plain UDP and UoT (TCP, optionally with TLS and an HTTP upgrade; section 1.1). `ws`, `quic`, `poll`, `webrtc` and `icmp` do not exist, there is no carrier interface yet (the client's `Transport` is still the two-variant enum), the link parser still knows only `udp` and `uot`, and subscriptions carry no minimum client version. What the code does for a reliable carrier today is in [specification.md](../specification.md) §10, §11, §12 and §10.9. This page is the look the owner asked for before any code: what a carrier is here, what each candidate costs and what is known about how censors treat it. Statements about censors are marked with a source number from the end of the page; what could not be sourced is marked `(unverified)`. Carriers come after the wire changes of [v6-design.md](v6-design.md) and do not change the handshake.
 
 ## Direction
 
-Carry OSTP datagrams inside other protocols, so that when one is blocked another may get through. The client never switches a carrier by itself: a profile has exactly one, the user picks it, as with transports today ([specification.md](../specification.md) §9.6).
+Carry OSTP datagrams inside other protocols, so that when one is blocked another may get through. The client never switches a carrier by itself: a profile has exactly one, the user picks it, as with transports today ([specification.md](../specification.md) §15.2).
 
 Two things to keep in mind before the list:
 
@@ -20,7 +20,7 @@ Two things to keep in mind before the list:
 ### 1.1 Today
 
 - **Client** (`ostp-client/src/transport/mod.rs`): `Transport` is an enum with two variants, `Udp(socket)` and `Uot { tx, rx }`. The protocol machine calls `send`, `send_to`, `recv` and `local_addr` on it and sees whole OSTP datagrams as `Bytes`. `connect_uot` opens TCP, then optionally TLS (`tls.rs`) and the HTTP upgrade on `ws_path`, and `spawn_uot_io` frames datagrams with a `u16` length. The choice is `config.transport.mode` (a string) plus the `tls`, `tls_sni`, `tls_insecure` and `ws_path` fields. Only `Udp` supports the TTL decoys.
-- **Server** (`ostp-server/src/transport/`): `udp.rs` reads UDP sockets; `sniff.rs` looks at the first byte of every TCP connection (raw UoT, TLS, HTTP) and hands it to `uot.rs`. Every connection registers a sender in `tcp_map`, keyed by the peer's `SocketAddr`, and pushes `(Bytes, SocketAddr)` into the one `udp_tx` channel the dispatcher reads. Replies to a peer go to the UDP socket or to its entry in `tcp_map`. Sessions are found by `session_id`, not by address, so a new connection is just a new address for an existing session ([specification.md](../specification.md) §9.6).
+- **Server** (`ostp-server/src/transport/`): `udp.rs` reads UDP sockets; `sniff.rs` looks at the first byte of every TCP connection (raw UoT, TLS, HTTP) and hands it to `uot.rs`. Every connection registers a sender in `tcp_map`, keyed by the peer's `SocketAddr`, and pushes `(Bytes, SocketAddr)` into the one `udp_tx` channel the dispatcher reads. Replies to a peer go to the UDP socket or to its entry in `tcp_map`. Sessions are found by `session_id`, not by address, so a new connection is just a new address for an existing session ([specification.md](../specification.md) §15.2).
 - **Link** (`ostp-core/src/share_link.rs`): `LinkTransport` is `Udp` or `Uot`. `type=` accepts `uot`, `tcp`, `http`; any other value falls to UDP. `tls=1` or `path=` forces `Uot`.
 
 So a carrier already is, in practice, "something that moves whole datagrams between a client and the dispatcher". The work is to make that an explicit interface instead of one more `match` arm.
@@ -31,10 +31,10 @@ So a carrier already is, in practice, "something that moves whole datagrams betw
 |---|---|---|
 | Datagram boundaries | A datagram goes in whole and comes out whole. | The protocol machine does not reassemble. A byte stream gets a length prefix (UoT already has one). |
 | Maximum datagram size | The carrier reports it; the session's `mtu` (a `ProtocolConfig` field today) is set below it. | QUIC datagrams and ICMP have limits that differ from UDP's. |
-| Reliability | Either is accepted. The carrier says which. | OSTP has its own ARQ and CUBIC ([specification.md](../specification.md) §9.1, §9.5). Over a reliable carrier it retransmits what the carrier already retransmits; this is how UoT works now. |
+| Reliability | Either is accepted. The carrier says which. | OSTP has its own ARQ and CUBIC ([specification.md](../specification.md) §10, §11). Over a reliable carrier it retransmits what the carrier already retransmits; this is how UoT works now. |
 | Ordering | Not required. | ARQ reorders. |
-| Own flow control | Must not stall the session in a way ARQ cannot see. | A stalled carrier looks like a silent server; the client's recovery acts after its silence limit (move the session, then full handshakes, always on the same carrier; [specification.md](../specification.md) §9.6, §9.7). |
-| Liveness | The carrier reports "closed" or "failed" to the bridge. | The bridge uses it for the move to a new connection ([specification.md](../specification.md) §9.6). |
+| Own flow control | Must not stall the session in a way ARQ cannot see. | A stalled carrier looks like a silent server; the client's recovery acts after its silence limit (move the session, then full handshakes, always on the same carrier; [specification.md](../specification.md) §15.2, §15.3). |
+| Liveness | The carrier reports "closed" or "failed" to the bridge. | The bridge uses it for the move to a new connection ([specification.md](../specification.md) §15.2). |
 | Address | The server gives each carrier connection a `SocketAddr` label (a real one for UDP and TCP, a synthetic one where there is none). | `tcp_map` and the dispatcher are keyed by it. |
 
 Proposed shape, for the code that follows this page: a client trait with `send(&Bytes)`, `recv(&mut [u8])`, `max_datagram() -> usize`, `is_reliable() -> bool`; on the server, an accept loop per carrier that registers connections in the same `tcp_map` and feeds the same `udp_tx`. `Transport` stays as the client's dispatch type; the TTL decoys stay UDP-only.

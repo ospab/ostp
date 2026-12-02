@@ -111,7 +111,7 @@ Session mappings are bound to the cryptographic `session_id`, not the network ad
 3. The client's proxied TCP/UDP flows stay alive; unacknowledged data is retransmitted over the new path.
 4. If the server does not answer (session expired or transport blocked), the client says so in the log and does nothing more on its own: the transport is the user's choice.
 
-Details in the [specification, §9.6](specification.md). Looking a session up for an unfamiliar address is gated behind a token bucket (50-token burst, refilled at 50/sec) so an address-spoofing flood can't force unbounded work.
+Details in the [specification, §15.1](specification.md#151-the-servers-rule). Looking a session up for an unfamiliar address is gated behind a token bucket per source (50-token burst, refilled at 20/sec) and a server-wide one (200/sec) so an address-spoofing flood can't force unbounded work.
 
 ---
 

@@ -106,7 +106,7 @@ ostp dns enable                            # фильтрующий DNS для �
   и спрашивают, принимать ли ключ сервера, изменившийся при обновлении подписки.
 
 Рукопожатие — `Noise_NKpsk0_25519_ChaChaPoly_BLAKE2s` в v6 (клиент знает ключ сервера) и `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` в v5,
-ChaCha20-Poly1305 на каждый пакет; см. [спецификацию](docs/ru/specification.md) и [Протокол v6](docs/ru/design/v6-design.md).
+ChaCha20-Poly1305 на каждый пакет; см. [спецификацию](docs/en/specification.md) и [Протокол v6](docs/ru/design/v6-design.md).
 
 ---
 
@@ -182,7 +182,7 @@ ostp [--config ПУТЬ] [КОМАНДА]
 
 - [Клиент](docs/ru/client.md) и [Сервер](docs/ru/server.md)
 - [Домены и TLS](docs/ru/tls.md)
-- [Спецификация протокола](docs/ru/specification.md), [Протокол v6](docs/ru/design/v6-design.md), [Обфускация](docs/ru/obfuscation.md), [Архитектура](docs/ru/architecture.md)
+- [Спецификация протокола](docs/en/specification.md), [Протокол v6](docs/ru/design/v6-design.md), [Обфускация](docs/ru/obfuscation.md), [Архитектура](docs/ru/architecture.md)
 - [Интеграции и API управления](docs/ru/integrations.md)
 - [Протокол тестирования](docs/ru/testing.md) перед каждым выпуском
 - [Журнал изменений](CHANGELOG.ru.md)
