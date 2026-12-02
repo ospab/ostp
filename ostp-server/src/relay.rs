@@ -158,24 +158,6 @@ const READER_QUANTUM: usize = 16 * 1024;
 /// past this they are dropped, as UDP may.
 const UDP_STREAM_QUEUE: usize = 256;
 
-/// Errors in a row after which a UDP association stops reading its outbound
-/// proxy's socket (direct replies still arrive), and the pause after each.
-const PROXY_UDP_MAX_ERRORS: u32 = 64;
-const PROXY_UDP_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
-
-fn clean_ipv6_mapped_v4(addr: std::net::SocketAddr) -> std::net::SocketAddr {
-    match addr {
-        std::net::SocketAddr::V6(v6) => {
-            if let Some(v4) = v6.ip().to_ipv4() {
-                std::net::SocketAddr::new(std::net::IpAddr::V4(v4), v6.port())
-            } else {
-                addr
-            }
-        }
-        _ => addr,
-    }
-}
-
 
 /// The stream is over on the server's side: the target's connection is closed
 /// and, in a v6 session, the stream's state is released (its id is not used
@@ -432,116 +414,22 @@ pub async fn handle_message(
                 let _ = ui_event_tx.send(UiEvent::Log(format!("Relay UDP ASSOCIATE stream_id={stream_id}")));
             }
             
-            let udp_bind_result = if let Some(ref bind_ip) = router.bind_ip {
-                tokio::net::UdpSocket::bind(format!("{}:0", bind_ip)).await
-            } else {
-                match tokio::net::UdpSocket::bind("[::]:0").await {
-                    Ok(s) => Ok(s),
-                    Err(_) => tokio::net::UdpSocket::bind("0.0.0.0:0").await,
-                }
-            };
-            
-            let server_udp = match udp_bind_result {
-                Ok(s) => std::sync::Arc::new(s),
-                Err(e) => {
-                    let _ = ui_event_tx.send(UiEvent::Log(format!("UDP bind failed: {e}")));
-                    // As when the slot is refused above: v6 opened the stream,
-                    // so the client is told and the stream is released (v5:
-                    // silent, as before). The permit goes back when dropped.
-                    if dispatcher.is_v6(session_id) {
-                        let _ = send_relay_to_stream(session_id, stream_id, RelayMessage::Error(format!("UDP associate failed: {e}")), dispatcher, socket, ui_event_tx, tcp_map).await;
-                        dispatcher.release_stream(session_id, stream_id);
-                    }
-                    return Ok(());
-                }
-            };
-            
-            let (udp_tx, mut udp_rx) = mpsc::channel::<(String, Bytes)>(UDP_STREAM_QUEUE);
-            let (cancel_tx, mut cancel_rx) = mpsc::channel::<()>(1);
+            let (udp_tx, udp_rx) = mpsc::channel::<(String, Bytes)>(UDP_STREAM_QUEUE);
+            let (cancel_tx, cancel_rx) = mpsc::channel::<()>(1);
 
-            // Set up in its own task: with an outbound SOCKS5 proxy this is a
-            // UDP ASSOCIATE handshake with it, and awaited on the server's
-            // packet loop a slow or dead proxy stopped every client. Datagrams
-            // the client sends meanwhile wait in `udp_rx`.
-            let router_task = router.clone();
-            let udp_reply_clone = udp_reply_tx.clone();
-            let client_ip = peer_addr.ip();
-            tokio::spawn(async move {
-                let session_router = std::sync::Arc::new(router_task.route_udp_associate(server_udp.clone(), client_ip).await);
-                // Plain DNS answers from other resolvers name the addresses
-                // this client will use (see `ip_names`).
-                let ip_names = router_task.ip_names.clone();
-
-                // Outbound UDP loop (tunnel -> target)
-                let tx_router = session_router.clone();
-                tokio::spawn(async move {
-                    // Ends when the stream is closed (udp_tx dropped).
-                    let _permit = permit;
-                    while let Some((target, data)) = udp_rx.recv().await {
-                        let mut forward_target = target.clone();
-                        if forward_target.starts_with("10.1.0.1:") {
-                            forward_target = forward_target.replace("10.1.0.1:", "127.0.0.1:");
-                        }
-                        let _ = tx_router.send_to(&data, &forward_target).await;
-                    }
-                });
-
-                // Inbound UDP loop (target -> tunnel)
-                let rx_sock = server_udp.clone();
-                let proxy_sock = session_router.get_proxy_sock();
-                let mut direct_buf = vec![0u8; 65536];
-                let mut proxy_buf = vec![0u8; 65536];
-                // Errors in a row from the proxy's socket. One error is a bad
-                // packet; a socket failing every time (closed, or ICMP
-                // errors) used to spin this loop at full speed.
-                let mut proxy_errors = 0_u32;
-                loop {
-                    if let Some(p) = proxy_sock.as_ref().filter(|_| proxy_errors < PROXY_UDP_MAX_ERRORS) {
-                        tokio::select! {
-                            _ = cancel_rx.recv() => break,
-                            res = rx_sock.recv_from(&mut direct_buf) => {
-                                if let Ok((len, addr)) = res {
-                                    if addr.port() == 53 {
-                                        ip_names.remember_dns_answer(client_ip, &direct_buf[..len]);
-                                    }
-                                    let _ = udp_reply_clone.try_send((session_id, stream_id, clean_ipv6_mapped_v4(addr).to_string(), direct_buf[..len].to_vec()));
-                                } else { break; }
-                            }
-                            res = p.recv_from(&mut proxy_buf) => {
-                                match res {
-                                    Ok((len, target_str)) => {
-                                        proxy_errors = 0;
-                                        if target_str.ends_with(":53") {
-                                            ip_names.remember_dns_answer(client_ip, &proxy_buf[..len]);
-                                        }
-                                        let _ = udp_reply_clone.try_send((session_id, stream_id, target_str, proxy_buf[..len].to_vec()));
-                                    }
-                                    Err(e) => {
-                                        proxy_errors += 1;
-                                        if proxy_errors == PROXY_UDP_MAX_ERRORS {
-                                            tracing::debug!("UDP association [{session_id}:{stream_id}]: the proxy socket keeps failing ({e}), no longer read");
-                                        }
-                                        tokio::time::sleep(PROXY_UDP_ERROR_BACKOFF).await;
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        tokio::select! {
-                            _ = cancel_rx.recv() => break,
-                            res = rx_sock.recv_from(&mut direct_buf) => {
-                                if let Ok((len, addr)) = res {
-                                    if addr.port() == 53 {
-                                        ip_names.remember_dns_answer(client_ip, &direct_buf[..len]);
-                                    }
-                                    let _ = udp_reply_clone.try_send((session_id, stream_id, clean_ipv6_mapped_v4(addr).to_string(), direct_buf[..len].to_vec()));
-                                } else { break; }
-                            }
-                        }
-                    }
-                }
-            });
-
+            // Nothing is opened here. The stream's sockets (and the
+            // association with an outbound SOCKS5 proxy) are made by the
+            // first datagram that has to leave this server, in
+            // `udp_assoc`, and closed when idle or with the stream.
+            let assoc = crate::udp_assoc::Assoc::new(
+                router.clone(),
+                peer_addr.ip(),
+                session_id,
+                stream_id,
+                udp_reply_tx.clone(),
+                Default::default(),
+            );
+            tokio::spawn(assoc.run(udp_rx, cancel_rx, permit));
 
             remotes.insert((session_id, stream_id), RemoteState {
                 data_tx: None,
@@ -557,68 +445,7 @@ pub async fn handle_message(
         }
         RelayMessage::UdpData(target, data) => {
             if let Some(remote) = remotes.get_mut(&(session_id, stream_id)) {
-                // Если целевой порт 53 — пробуем перехватить через встроенный DNS
-                if target.ends_with(":53") {
-                    // `.ov` is answered here whatever the DNS settings: a fake
-                    // address for the overnet gateway, never a public resolver.
-                    if let Some(response) = router.overnet().answer_dns(&data) {
-                        let _ = udp_reply_tx.try_send((session_id, stream_id, target, response));
-                        return Ok(());
-                    }
-                    // No IPv6 here: an IPv6 address would only give the
-                    // device a connection that is reset (see `ipv6_egress`).
-                    if !router.ipv6_egress {
-                        if let Some(response) = ostp_dns::empty_answer_for_aaaa(&data) {
-                            let _ = udp_reply_tx.try_send((session_id, stream_id, target, response));
-                            return Ok(());
-                        }
-                    }
-                    let should_intercept = router.dns_server.answers(&target);
-
-                    if should_intercept {
-                        // Resolved in its own task: this runs on the server's
-                        // only packet loop, and a cache miss waits for the
-                        // upstream (up to 4 s per resolver). Awaited here, it
-                        // stopped every packet of every client meanwhile.
-                        let router = router.clone();
-                        let udp_reply_tx = udp_reply_tx.clone();
-                        let ui_event_tx = ui_event_tx.clone();
-                        let client_ip = peer_addr.ip();
-                        tokio::spawn(async move {
-                            match router.route_dns(client_ip, &data).await {
-                                Some(response) => {
-                                    let _ = udp_reply_tx.try_send((session_id, stream_id, target, response));
-                                }
-                                None => {
-                                    // route_dns вернул None — значит DoH упал и enabled=true
-                                    // в режиме перехвата уже вернул SERVFAIL
-                                    // просто блокируем, не пускаем к 8.8.8.8 с IP сервера
-                                    if router.debug {
-                                        let _ = ui_event_tx.send(UiEvent::Log(format!(
-                                            "DNS [{session_id}:{stream_id}] DoH failed for {target}, dropping (intercept=true)"
-                                        )));
-                                    }
-                                }
-                            }
-                        });
-                        return Ok(());
-                    } else {
-                        // intercept отключён: forward как обычный UDP
-                        if router.debug {
-                            let _ = ui_event_tx.send(UiEvent::Log(format!(
-                                "DNS [{session_id}:{stream_id}] passthrough to {target} (intercept disabled)"
-                            )));
-                        }
-                    }
-                }
-
-                // DNS over QUIC (853) and DoH over HTTP/3 to a public resolver
-                // (443) skip the filtering the same way; dropped, so the device
-                // falls back to plain port 53.
-                if router.dns_server.is_dns_bypass(&target) {
-                    if router.debug {
-                        let _ = ui_event_tx.send(UiEvent::Log(format!("DNS [{session_id}:{stream_id}] encrypted DNS over UDP to {target} dropped")));
-                    }
+                if answered_locally(&router, session_id, stream_id, peer_addr.ip(), &target, &data, &udp_reply_tx, ui_event_tx) {
                     return Ok(());
                 }
 
@@ -631,6 +458,86 @@ pub async fn handle_message(
         }
     }
     Ok(())
+}
+
+/// A client's UDP datagram that the server answers or drops itself, so that
+/// nothing goes out and no socket is opened for it: DNS the built-in resolver
+/// answers, `.ov`, an empty AAAA where the server has no IPv6, encrypted DNS
+/// over UDP. True when it was handled here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn answered_locally(
+    router: &std::sync::Arc<crate::router::Router>,
+    session_id: u32,
+    stream_id: u32,
+    client_ip: std::net::IpAddr,
+    target: &str,
+    data: &[u8],
+    udp_reply_tx: &mpsc::Sender<(u32, u32, String, Vec<u8>)>,
+    ui_event_tx: &mpsc::UnboundedSender<UiEvent>,
+) -> bool {
+    // Если целевой порт 53 — пробуем перехватить через встроенный DNS
+    if target.ends_with(":53") {
+        // `.ov` is answered here whatever the DNS settings: a fake
+        // address for the overnet gateway, never a public resolver.
+        if let Some(response) = router.overnet().answer_dns(data) {
+            let _ = udp_reply_tx.try_send((session_id, stream_id, target.to_string(), response));
+            return true;
+        }
+        // No IPv6 here: an IPv6 address would only give the
+        // device a connection that is reset (see `ipv6_egress`).
+        if !router.ipv6_egress {
+            if let Some(response) = ostp_dns::empty_answer_for_aaaa(data) {
+                let _ = udp_reply_tx.try_send((session_id, stream_id, target.to_string(), response));
+                return true;
+            }
+        }
+        if router.dns_server.answers(target) {
+            // Resolved in its own task: this runs on the server's
+            // only packet loop, and a cache miss waits for the
+            // upstream (up to 4 s per resolver). Awaited here, it
+            // stopped every packet of every client meanwhile.
+            let router = router.clone();
+            let udp_reply_tx = udp_reply_tx.clone();
+            let ui_event_tx = ui_event_tx.clone();
+            let target = target.to_string();
+            let data = data.to_vec();
+            tokio::spawn(async move {
+                match router.route_dns(client_ip, &data).await {
+                    Some(response) => {
+                        let _ = udp_reply_tx.try_send((session_id, stream_id, target, response));
+                    }
+                    None => {
+                        // route_dns вернул None — значит DoH упал и enabled=true
+                        // в режиме перехвата уже вернул SERVFAIL
+                        // просто блокируем, не пускаем к 8.8.8.8 с IP сервера
+                        if router.debug {
+                            let _ = ui_event_tx.send(UiEvent::Log(format!(
+                                "DNS [{session_id}:{stream_id}] DoH failed for {target}, dropping (intercept=true)"
+                            )));
+                        }
+                    }
+                }
+            });
+            return true;
+        }
+        // intercept отключён: forward как обычный UDP
+        if router.debug {
+            let _ = ui_event_tx.send(UiEvent::Log(format!(
+                "DNS [{session_id}:{stream_id}] passthrough to {target} (intercept disabled)"
+            )));
+        }
+    }
+
+    // DNS over QUIC (853) and DoH over HTTP/3 to a public resolver
+    // (443) skip the filtering the same way; dropped, so the device
+    // falls back to plain port 53.
+    if router.dns_server.is_dns_bypass(target) {
+        if router.debug {
+            let _ = ui_event_tx.send(UiEvent::Log(format!("DNS [{session_id}:{stream_id}] encrypted DNS over UDP to {target} dropped")));
+        }
+        return true;
+    }
+    false
 }
 
 /// v6: the client opens `stream_id`. Returns false (after telling the client)

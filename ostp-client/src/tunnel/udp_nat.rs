@@ -105,13 +105,13 @@ async fn spawn_session(
             if debug {
                 tracing::info!("Starting UDP BYPASS session for {}", src);
             }
-            let res = start_udp_bypass_session(src, phys_if_index, p_if_name, &mut session_rx, tx_clone).await;
+            let res = start_udp_bypass_session(src, phys_if_index, p_if_name, &mut session_rx, tx_clone, idle_timeout(dst)).await;
             if let Err(e) = res {
                 crate::logs::udp_session_ended("UDP BYPASS", src, &format!("{:?}", e));
             }
         } else {
             tracing::debug!("Starting UDP NAT session for {}", src);
-            let res = start_udp_session(src, proxy_addr_clone, &mut session_rx, tx_clone).await;
+            let res = start_udp_session(src, proxy_addr_clone, &mut session_rx, tx_clone, idle_timeout(dst)).await;
             if let Err(e) = res {
                 crate::logs::udp_session_ended("UDP NAT", src, &format!("{:?}", e));
             }
@@ -123,6 +123,14 @@ async fn spawn_session(
 /// Idle time after which a UDP session (bypass or tunnel) is torn down.
 const UDP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// The same for a flow to port 53: a query is answered at once or never, and
+/// every query comes from a new source port, so the flows would pile up.
+const UDP_DNS_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn idle_timeout(dst: SocketAddr) -> std::time::Duration {
+    if dst.port() == 53 { UDP_DNS_IDLE_TIMEOUT } else { UDP_IDLE_TIMEOUT }
+}
+
 async fn start_udp_bypass_session(
     client_src: SocketAddr,
     // Windows binds bypass sockets by interface index, Linux by name.
@@ -130,6 +138,7 @@ async fn start_udp_bypass_session(
     _phys_if_name: Option<String>,
     session_rx: &mut mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     smoltcp_tx: Arc<Mutex<netstack_smoltcp::udp::WriteHalf>>,
+    idle_timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
     let socket = match client_src {
         SocketAddr::V4(_) => UdpSocket::bind("0.0.0.0:0").await?,
@@ -161,7 +170,7 @@ async fn start_udp_bypass_session(
     let mut buf = [0u8; 65536];
     loop {
         tokio::select! {
-            outbound = tokio::time::timeout(UDP_IDLE_TIMEOUT, session_rx.recv()) => {
+            outbound = tokio::time::timeout(idle_timeout, session_rx.recv()) => {
                 match outbound {
                     Ok(Some((payload, dst))) => { socket.send_to(&payload, dst).await?; }
                     // Channel closed or idle: dropping the socket ends the flow.
@@ -189,6 +198,7 @@ async fn start_udp_session(
     proxy_addr: String,
     session_rx: &mut mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     smoltcp_tx: Arc<Mutex<netstack_smoltcp::udp::WriteHalf>>,
+    idle_timeout: std::time::Duration,
 ) -> anyhow::Result<()> {
     // 1. TCP Connect to SOCKS5 proxy
     let mut tcp = TcpStream::connect(&proxy_addr).await?;
@@ -250,7 +260,7 @@ async fn start_udp_session(
     
     let mut buf = vec![0u8; 65536];
     
-    let timeout = UDP_IDLE_TIMEOUT;
+    let timeout = idle_timeout;
     let mut tcp_buf = [0u8; 1];
 
     loop {
