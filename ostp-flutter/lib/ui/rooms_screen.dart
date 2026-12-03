@@ -146,7 +146,6 @@ class _RoomsScreenState extends State<RoomsScreen> {
         ),
       ),
     );
-    ctrl.dispose();
     if (nick == null) return null;
     await widget.prefs.setString(roomNickKey, nick);
     await RoomsCore.setNick(nick);
@@ -173,7 +172,6 @@ class _RoomsScreenState extends State<RoomsScreen> {
         ],
       ),
     );
-    ctrl.dispose();
     return value;
   }
 
