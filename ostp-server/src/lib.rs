@@ -278,7 +278,8 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
     let info_reload = info_state.clone();
 
     // The rooms: read now, and again with every reload of the config.
-    let rooms_hub = Arc::new(rooms::RoomHub::default());
+    let rooms_dir = config_path.as_ref().and_then(|p| p.parent()).map(|d| d.to_path_buf());
+    let rooms_hub = Arc::new(rooms::RoomHub::new(rooms_dir.as_ref().map(|d| d.join(rooms::STATE_FILE))));
     if let Some(path) = &config_path {
         if let Ok(cfg) = config_io::parse_config(path) {
             let keys = shared_keys.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -286,6 +287,28 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
         }
     }
     let rooms_reload = rooms_hub.clone();
+    // Rooms of users idle for too long go, and what `ostp rooms delete` left
+    // for the running server is done.
+    {
+        let hub = rooms_hub.clone();
+        let requests = rooms_dir.map(|d| d.join(rooms::REQUESTS_FILE));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if let Some(path) = &requests {
+                    if path.exists() {
+                        for line in hub.run_requests(path) {
+                            tracing::info!("rooms: {line}");
+                        }
+                    }
+                }
+                let n = hub.sweep();
+                if n > 0 {
+                    tracing::info!("rooms: {n} idle room(s) deleted");
+                }
+            }
+        });
+    }
 
     // Background config hot-reloader for access keys
     let shared_keys_clone = shared_keys.clone();
@@ -1048,6 +1071,9 @@ impl Shard {
                         delivery.session_id, delivery.stream_id, delivery.msg,
                         &mut self.dispatcher, &self.socket, &self.ui_event_tx, &self.tcp_map,
                     ).await;
+                    if delivery.end {
+                        relay::end_stream(delivery.session_id, delivery.stream_id, &mut self.remotes, &mut self.dispatcher);
+                    }
                 }
             }
         }
@@ -1345,8 +1371,15 @@ fn apply_rooms(hub: &rooms::RoomHub, section: Option<&serde_json::Value>, keys: 
     let was = hub.is_enabled();
     match hub.apply_section(section, keys) {
         Ok(warnings) => {
-            for w in warnings {
-                tracing::warn!("rooms: {w}");
+            // Names of rooms and users are not logged in `strict` mode.
+            if ostp_core::logpriv::privacy() == ostp_core::logpriv::Privacy::Strict {
+                if !warnings.is_empty() {
+                    tracing::warn!("rooms: {} entries of the section name no user or room that exists", warnings.len());
+                }
+            } else {
+                for w in warnings {
+                    tracing::warn!("rooms: {w}");
+                }
             }
             let rooms = hub.snapshot();
             if !rooms.is_empty() || was {
@@ -1556,10 +1589,10 @@ async fn handle_udp_packet(
                 }
             }
             // v6 datagrams (UDP): not ordered with the streams, only UdpData
-            // and the datagrams of a room are allowed on them.
+            // and the packets of a room are allowed on them.
             for (session_id, stream_id, payload) in datagrams {
                 match RelayMessage::decode(&payload) {
-                    Ok(msg @ (RelayMessage::UdpData(..) | RelayMessage::RoomData { .. })) => {
+                    Ok(msg @ (RelayMessage::UdpData(..) | RelayMessage::RoomPacket(..))) => {
                         if let Err(e) = relay::handle_message(
                             peer_addr, session_id, stream_id, msg, dispatcher, socket, remotes, ui_event_tx,
                             udp_reply_tx.clone(), connect_tx.clone(), router.clone(), tcp_map, session_backpressure,
@@ -1568,7 +1601,7 @@ async fn handle_udp_packet(
                         }
                     }
                     _ => {
-                        let _ = ui_event_tx.send(UiEvent::Log(format!("Datagram of stream [{session_id}:{stream_id}] is not UDP or room data, dropped")));
+                        let _ = ui_event_tx.send(UiEvent::Log(format!("Datagram of stream [{session_id}:{stream_id}] is not UDP data or a room packet, dropped")));
                     }
                 }
             }

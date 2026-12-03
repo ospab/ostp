@@ -403,6 +403,92 @@
     </div>
 
 
+    <!-- ── ROOMS ────────────────────────────────────────────── -->
+    <div id="rooms-screen" class="screen">
+      <header class="topbar">
+        <button id="btn-rooms-back" class="icon-btn" aria-label="Back" title="Back">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M19 12H5M12 19l-7-7 7-7"/>
+          </svg>
+        </button>
+        <span class="topbar-title">Rooms</span>
+        <button id="btn-rooms-nick" class="icon-btn" aria-label="Your display name" title="Your display name">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+            <circle cx="12" cy="7" r="4"/>
+          </svg>
+        </button>
+      </header>
+      <div class="settings-body">
+        <div id="rooms-problem" class="error-banner hidden" role="alert"></div>
+        <p id="rooms-note" class="card-note rooms-note hidden"></p>
+
+        <!-- Inside a room -->
+        <div id="rooms-current" class="hidden">
+          <div class="section-divider"><span id="room-cur-name"></span></div>
+          <p id="room-cur-state" class="card-note hidden"></p>
+          <div class="kv-card">
+            <div class="kv-row"><span class="k">Your address</span>
+              <span class="v-wrap"><span class="v mono" id="room-cur-addr">-</span>
+              <button id="btn-room-copy" class="compact-btn btn secondary" type="button">Copy</button></span></div>
+            <div class="kv-row"><span class="k">Network</span><span class="v mono" id="room-cur-net">-</span></div>
+            <div class="kv-row"><span class="k">Your name</span><span class="v" id="room-cur-me">-</span></div>
+            <div class="kv-row"><span class="k">Passes</span><span class="v" id="room-cur-ports">everything</span></div>
+          </div>
+          <div class="section-divider"><span>Members</span></div>
+          <div id="room-members" class="kv-card"></div>
+          <div class="prober-actions">
+            <button id="btn-room-leave" class="btn secondary" type="button">Leave room</button>
+            <button id="btn-room-passwd" class="btn secondary hidden" type="button">Change password</button>
+            <button id="btn-room-delete" class="btn danger hidden" type="button">Delete room</button>
+          </div>
+        </div>
+
+        <!-- Not in a room -->
+        <div id="rooms-lobby" class="hidden">
+          <div class="section-divider"><span>Rooms on this server</span></div>
+          <div id="rooms-list" class="kv-card"></div>
+          <p id="rooms-empty" class="empty-note hidden">No room is listed. Join one by its name below.</p>
+
+          <div class="section-divider"><span>Join by name</span></div>
+          <div class="field-group">
+            <label class="field-label" for="room-join-name">Room name</label>
+            <input id="room-join-name" class="field-input" type="text" maxlength="32" spellcheck="false" autocomplete="off" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="room-join-pass">Password</label>
+            <input id="room-join-pass" class="field-input" type="password" maxlength="256" autocomplete="off" />
+          </div>
+          <div class="prober-actions"><button id="btn-room-join" class="btn primary" type="button">Join room</button></div>
+
+          <div id="rooms-create-block">
+            <div class="section-divider"><span>Make a room</span></div>
+            <div class="field-group">
+              <label class="field-label" for="room-new-name">Room name</label>
+              <input id="room-new-name" class="field-input" type="text" maxlength="32" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="room-new-pass">Password</label>
+              <input id="room-new-pass" class="field-input" type="password" maxlength="256" autocomplete="off" />
+              <div id="room-new-hint" class="field-hint"></div>
+            </div>
+            <div class="toggle-row">
+              <div class="toggle-text">
+                <span class="toggle-name">Listed</span>
+                <span class="toggle-hint">Everyone on this server sees the room in the list. Off: only those who know its name can join.</span>
+              </div>
+              <label class="toggle">
+                <input type="checkbox" id="room-new-listed" checked />
+                <span class="toggle-track"><span class="toggle-thumb"></span></span>
+              </label>
+            </div>
+            <div class="prober-actions"><button id="btn-room-create" class="btn primary" type="button">Make room</button></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+
     <!-- ── WELCOME (first run) ──────────────────────────────── -->
     <div id="welcome-screen" class="screen">
       <header class="topbar">
@@ -679,6 +765,39 @@
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   </div>
+
+    <!-- Rooms: the display name, asked before anything else on the first visit -->
+    <div id="nick-modal" class="modal-overlay hidden">
+      <div class="modal-content">
+        <h3 class="modal-title" id="nick-title">Your display name</h3>
+        <p class="modal-text">The other members of a room see this name. It is not your key or your account name. 1 to 24 letters, digits, spaces, - and _.</p>
+        <div class="field-group">
+          <input id="nick-input" class="field-input" type="text" maxlength="24" spellcheck="false" autocomplete="off" aria-label="Display name" />
+        </div>
+        <p id="nick-error" class="field-hint is-error"></p>
+        <div class="modal-actions">
+          <button id="btn-nick-cancel" class="btn secondary" type="button">Cancel</button>
+          <button id="btn-nick-save" class="btn primary" type="button">Save name</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Rooms: a password for one room -->
+    <div id="room-pass-modal" class="modal-overlay hidden">
+      <div class="modal-content">
+        <h3 class="modal-title" id="room-pass-title"></h3>
+        <p class="modal-text" id="room-pass-text"></p>
+        <div class="field-group">
+          <input id="room-pass-input" class="field-input" type="password" maxlength="256" autocomplete="off" aria-label="Password" />
+        </div>
+        <p id="room-pass-error" class="field-hint is-error"></p>
+        <div class="modal-actions">
+          <button id="btn-room-pass-cancel" class="btn secondary" type="button">Cancel</button>
+          <button id="btn-room-pass-ok" class="btn primary" type="button">OK</button>
+        </div>
+      </div>
+    </div>
+
 
     <!-- A subscription's server: operator, what the server reports, the key -->
     <div id="info-modal" class="modal-overlay hidden">

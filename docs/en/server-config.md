@@ -353,31 +353,57 @@ Cloudflare WARP as the server's exit: OSTP runs a WireGuard client to Cloudflare
 
 ## rooms
 
-Private UDP networks between chosen users of this server: two friends, a game that one of them hosts on their own computer. Off unless a room is listed: without the section the server has no rooms and treats the room network like any other address. Nothing opens a port; everything rides inside the existing tunnels. The section is re-read with the config every 5 seconds (hot reload) and `ostp check` validates it. How it works: [server.md](server.md#rooms-a-private-udp-network-between-users); `ostp rooms` edits it.
+Private IPv4 networks between chosen users of this server: friends and a game one of them hosts, a LAN party. Whole IP packets (TCP, UDP, ICMP) go between members inside the tunnels. Off unless the section lists a room or `user_rooms` is on: without them the server has no rooms and treats the room network like any other address. Nothing opens a port. The section is re-read with the config every 5 seconds (hot reload) and `ostp check` validates it. How it works: [server.md](server.md#rooms-a-private-network-between-users); `ostp rooms` edits it.
 
 | Field | Type | Default | What it does and when to change it |
 |---|---|---|---|
-| `subnet` | string | `"10.88.0.0/16"` | The room network, `a.b.c.d/p`, p from 8 to 24, inside a private range (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10) and not containing 10.1.0.1 (the server's own address in the tunnel). Every member gets one address in it. While rooms exist, no client connection can leave this server for an address in it, `local_access` or not. Change it only when it collides with a network your members use. |
-| `list` | array of rooms | `[]` | The rooms. Empty or absent: no rooms. |
+| `subnet` | string | `"10.88.0.0/16"` | The room network, `a.b.c.d/p`, p from 8 to 24, inside a private range (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10) and not containing 10.1.0.1 (the server's own address in the tunnel). Every member gets one address in it. While rooms are on, no client connection can leave this server for an address in it, `local_access` or not, and a packet leaves a room only for a member of the same room. Change it only when it collides with a network your members use. |
+| `list` | array of rooms | `[]` | The owner's rooms (below). |
+| `user_rooms` | bool | `false` | Any client with a valid key may make rooms (name, password, listed or hidden), list them, join with a password, and manage the ones it made. Turning it off removes the rooms users made, after telling their members. |
+| `banned` | array of strings | `[]` | Users (`name` or `sub_id`) who may do nothing with rooms: no list, no join, no make; the apps do not show the Rooms button; a member is taken out on the next reload and the others see it leave. `ostp rooms ban USER`. |
+| `limits` | object | see below | The limits of rooms made by users, and of all room traffic. |
 
-A room:
+A room of the owner:
 
 | Field | Type | Default | What it does and when to change it |
 |---|---|---|---|
-| `name` | string | required | 1 to 64 letters, digits, `-`, `_`, `.`; unique. What a client gives to join (`rooms` in its config, `--room`). |
-| `members` | array of strings | `[]` | Who may join: the `name` or the `sub_id` of a user in `access_keys`. An entry that matches no user, or more than one, is skipped with a warning in the log. Others see a member by its user name (never the `sub_id`). |
-| `ports` | array of strings | required, at least one | What may pass between members, as `udp/34197`; at most 16. `tcp/...` is refused: this version carries UDP only. A datagram to any other port is dropped. |
+| `name` | string | required | 1 to 32 letters, digits, space, `-`, `_`, `.`; unique, not case sensitive. What a client gives to join. |
+| `members` | array of strings | `[]` | Who may join without a password: the `name` or the `sub_id` of a user in `access_keys`. An entry that matches no user, or more than one, is skipped with a warning in the log (in `strict` log mode only a count). |
+| `password` | string | absent | A salted PBKDF2 hash (`ostp rooms password ROOM`, never the password): any client with a valid key that knows the password may join, next to the members. |
+| `listed` | bool | `false` | The room is in every user's list. Off: only its members, and those who know its name, find it. |
+| `ports` | array of strings | `[]` | The port filter. Empty: everything passes (all protocols and ports, ICMP included). Otherwise `udp/34197`, `tcp/25565`, `icmp` (at most 32): a TCP or UDP packet passes when its source or destination port is listed (the answer of a service has its port as the source), an ICMP one when `icmp` is listed; everything else, and IP fragments, is dropped. |
+
+`limits` (every one has a default; the values are checked at start and by `ostp check`):
+
+| Field | Default | What it limits |
+|---|---|---|
+| `min_password` | `8` | Shortest password of a room a user makes, characters. |
+| `max_rooms_per_key` | `3` | Rooms one key may have made at once. |
+| `max_members` | `16` | Members of one room. |
+| `max_rooms` | `100` | Rooms users made, on the server. |
+| `join_attempts_per_minute` | `5` | Wrong joins (and creations) per minute, per key and per room name, before a lockout. |
+| `lockout_seconds` | `60` | The first lockout; it doubles with every repeat, at most an hour; a quiet hour forgives it. |
+| `idle_ttl_hours` | `24` | A room a user made with nobody connected for this long is deleted. The owner's rooms are never deleted. |
+| `packets_per_second` | `2000` | Room packets per second one member may send (a burst of one second's worth). |
+| `bytes_per_second` | `4194304` | Room bytes per second one member may send. |
+| `password_iterations` | `300000` | PBKDF2-HMAC-SHA256 iterations for new room passwords (the same as the panel's); the cost is kept in each hash. |
+
+A packet is at most 1400 bytes (the room MTU). Rooms made by users, their members' display names and addresses, and the hashes of their passwords are kept in `rooms.json` next to `config.json`; it is read at start and rewritten on every change.
 
 ```jsonc
 "rooms": {
   "subnet": "10.88.0.0/16",
+  "user_rooms": true,
+  "banned": ["mallory"],
+  "limits": { "max_members": 8 },
   "list": [
-    { "name": "factorio", "members": ["alice", "bob"], "ports": ["udp/34197"] }
+    { "name": "factorio", "members": ["alice", "bob"], "ports": ["udp/34197"] },
+    { "name": "lan party", "password": "pbkdf2-sha256$300000$...", "listed": true }
   ]
 }
 ```
 
-A member's address is a hash of the room's name and the entry as written, so it stays the same across restarts and when other rooms or members change (two entries that land on the same address are told apart by name order: the later one takes the next free address).
+A member's address in the owner's rooms is a hash of the room's name and the entry as written, so it stays the same across restarts and when other rooms or members change; a member who joined with a password, or a member of a room a user made, keeps the address it was given.
 
 ## protocol
 

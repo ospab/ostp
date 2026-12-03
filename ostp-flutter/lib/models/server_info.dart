@@ -34,16 +34,26 @@ class KeyInfo {
       {'used_bytes': usedBytes, 'limit_bytes': limitBytes, 'expires_at': expiresAt, 'max_devices': maxDevices};
 }
 
+/// Whether this key has rooms on the server, as the server says it inside the
+/// tunnel; what decides if the app offers the Rooms page.
+class RoomsOffer {
+  final bool available, userRooms;
+  const RoomsOffer({required this.available, this.userRooms = false});
+  Map<String, dynamic> toJson() => {'available': available, 'user_rooms': userRooms};
+}
+
 class ServerInfo {
   final OperatorInfo? operator;
   final ReportedInfo? server;
   final KeyInfo? key;
-  const ServerInfo({this.operator, this.server, this.key});
+  final RoomsOffer? rooms;
+  const ServerInfo({this.operator, this.server, this.key, this.rooms});
 
   Map<String, dynamic> toJson() => {
         if (operator != null) 'operator': operator!.toJson(),
         if (server != null) 'server': server!.toJson(),
         if (key != null) 'key': key!.toJson(),
+        if (rooms != null) 'rooms': rooms!.toJson(),
       };
 
   static String? _str(Object? v, int max) {
@@ -106,8 +116,13 @@ class ServerInfo {
       );
       if (key.isEmpty) key = null;
     }
-    if (op == null && srv == null && key == null) return null;
-    return ServerInfo(operator: op, server: srv, key: key);
+    RoomsOffer? rooms;
+    final r = v['rooms'];
+    if (r is Map && r['available'] is bool) {
+      rooms = RoomsOffer(available: r['available'] as bool, userRooms: r['user_rooms'] == true);
+    }
+    if (op == null && srv == null && key == null && rooms == null) return null;
+    return ServerInfo(operator: op, server: srv, key: key, rooms: rooms);
   }
 }
 

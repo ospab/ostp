@@ -170,6 +170,34 @@ class MainActivity : FlutterActivity() {
                         result.error("ERROR", e.message, null)
                     }
                 }
+                "roomsState" -> {
+                    // The rooms of the running tunnel as JSON; "" without one.
+                    try {
+                        result.success(net.ostp.client.OstpClientSdk.roomsState())
+                    } catch (e: Throwable) {
+                        result.error("ERROR", e.message, null)
+                    }
+                }
+                "roomsRequest" -> {
+                    // Waits for the server (and for a password to be checked, which
+                    // is slow on purpose): never on the UI thread.
+                    val requestJson = call.argument<String>("requestJson") ?: "{}"
+                    Thread {
+                        try {
+                            val reply = net.ostp.client.OstpClientSdk.roomsRequest(requestJson)
+                            runOnUiThread { result.success(reply) }
+                        } catch (e: Throwable) {
+                            runOnUiThread { result.error("ERROR", e.message, null) }
+                        }
+                    }.start()
+                }
+                "roomsSetNick" -> {
+                    try {
+                        result.success(net.ostp.client.OstpClientSdk.roomsSetNick(call.argument<String>("nick") ?: ""))
+                    } catch (e: Throwable) {
+                        result.error("ERROR", e.message, null)
+                    }
+                }
                 "runProberMatrix" -> {
                     // Real handshakes over every address x transport combo can
                     // take several seconds total — same reasoning as

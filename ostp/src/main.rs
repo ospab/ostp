@@ -83,10 +83,14 @@ enum Commands {
     /// Connect using a share link (ostp://ACCESS_KEY@HOST:PORT)
     Connect {
         url: String,
-        /// Join a room of the server once connected (repeat for more): a private UDP network with
-        /// the other members, e.g. to play a game one of you hosts. Never joined unless asked.
+        /// Join a room of the server once connected: a private network with the other members,
+        /// e.g. to play a game one of you hosts. Needs TUN mode and --nick. Never joined unless
+        /// asked. A room with a password: put it in the OSTP_ROOM_PASSWORD environment variable.
         #[arg(long = "room", value_name = "NAME")]
         rooms: Vec<String>,
+        /// Your display name in the room (1 to 24 letters, digits, spaces, - and _): the others see it
+        #[arg(long = "nick", value_name = "NAME")]
+        nick: Option<String>,
     },
     /// Uninstall OSTP: stop service, remove the binary (the configuration stays unless --purge)
     Uninstall {
@@ -226,6 +230,8 @@ struct LegacyArgs {
     migrate_dry_run: bool,
     /// `--room` of `connect`.
     rooms: Vec<String>,
+    /// `--nick` of `connect`.
+    room_nick: Option<String>,
 }
 
 /// TUN and mux questions for a link given to `ostp connect` or `ostp import`.
@@ -305,6 +311,7 @@ fn parse_ostp_link(link: &str) -> Result<ClientConfig> {
         mux: None,
         send_hwid: None,
         rooms: None,
+        room_nick: None,
         gui: None,
     })
 }
@@ -1363,6 +1370,7 @@ async fn run_app() -> Result<()> {
         migrate: false,
         migrate_dry_run: false,
         rooms: Vec::new(),
+        room_nick: None,
     };
 
     if let Some(cmd) = raw_args.command {
@@ -1397,7 +1405,7 @@ async fn run_app() -> Result<()> {
             Commands::Links { view: Some(_), all } => return cmd_links_qr(&args.config, all),
             Commands::Links { view: None, .. } => { args.links = true; }
             Commands::Check => { args.check = true; }
-            Commands::Connect { url, rooms } => { args.url = Some(url); args.rooms = rooms; }
+            Commands::Connect { url, rooms, nick } => { args.url = Some(url); args.rooms = rooms; args.room_nick = nick; }
             Commands::Uninstall { yes, purge } => return cmd_uninstall(&args.config, yes, purge),
             Commands::Update { branch, version } => { args.update = true; args.update_branch = branch; args.target_version = version; }
             Commands::Import { url } => { args.import = Some(url); }
@@ -1556,6 +1564,7 @@ async fn run_app() -> Result<()> {
         prompt_client_options(&mut client_cfg);
         if !args.rooms.is_empty() {
             client_cfg.rooms = Some(args.rooms.clone());
+            client_cfg.room_nick = args.room_nick.clone();
         }
 
         return run_client_directly(client_cfg).await;
@@ -1619,10 +1628,15 @@ async fn run_app() -> Result<()> {
                         warp_cmd::print_check_line(s.warp.clone())?;
                         let rooms = ostp_server::rooms::RoomsConfig::from_value(s.rooms.as_ref())
                             .map_err(|e| anyhow!("Invalid 'rooms' section: {e}"))?;
-                        if rooms.list.is_empty() {
-                            println!("  Rooms: none (private networks between users: ostp rooms add)");
+                        if rooms.list.is_empty() && !rooms.user_rooms {
+                            println!("  Rooms: none (private networks between users: ostp rooms add, or ostp rooms users on)");
                         } else {
-                            println!("  Rooms: {} ({}) - details: ostp rooms", rooms.list.len(), rooms.subnet);
+                            println!(
+                                "  Rooms: {} of the owner, rooms made by users {} ({}) - details: ostp rooms",
+                                rooms.list.len(),
+                                if rooms.user_rooms { "on" } else { "off" },
+                                rooms.subnet
+                            );
                         }
                     }
                     AppMode::Client(c) => {

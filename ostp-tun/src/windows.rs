@@ -57,6 +57,38 @@ pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool 
     }
 }
 
+/// `netsh interface ipv4 add address`: an extra address of the adapter, gone
+/// with it (`store=active`).
+pub(crate) fn add_address(addr: std::net::Ipv4Addr, prefix: u8) -> bool {
+    let idx = TUN_IF.load(std::sync::atomic::Ordering::Relaxed);
+    if idx == 0 {
+        return false;
+    }
+    let args: Vec<String> = ["interface", "ipv4", "add", "address"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([format!("name={idx}"), format!("address={addr}"), format!("mask={}", crate::netmask(prefix)), "store=active".to_string()])
+        .collect();
+    let ok = netsh(&args);
+    if !ok {
+        tracing::warn!("could not give the tunnel the room address");
+    }
+    ok
+}
+
+pub(crate) fn remove_address(addr: std::net::Ipv4Addr, _prefix: u8) {
+    let idx = TUN_IF.load(std::sync::atomic::Ordering::Relaxed);
+    if idx == 0 {
+        return;
+    }
+    let args: Vec<String> = ["interface", "ipv4", "delete", "address"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([format!("name={idx}"), format!("address={addr}")])
+        .collect();
+    let _ = netsh(&args);
+}
+
 pub(crate) fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
     let idx = TUN_IF.load(std::sync::atomic::Ordering::Relaxed);
     if idx == 0 {

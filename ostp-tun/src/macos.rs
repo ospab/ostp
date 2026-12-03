@@ -47,6 +47,23 @@ pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool 
     added
 }
 
+/// `ifconfig utun5 inet <addr> <addr> netmask <mask> alias`: an extra address of the TUN.
+pub(crate) fn add_address(addr: std::net::Ipv4Addr, prefix: u8) -> bool {
+    let (a, mask) = (addr.to_string(), crate::netmask(prefix).to_string());
+    let added = Command::new("ifconfig")
+        .args(["utun5", "inet", &a, &a, "netmask", &mask, "alias"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !added {
+        tracing::warn!("could not give the tunnel the room address");
+    }
+    added
+}
+
+pub(crate) fn remove_address(addr: std::net::Ipv4Addr, _prefix: u8) {
+    let _ = Command::new("ifconfig").args(["utun5", "inet", &addr.to_string(), "-alias"]).output();
+}
+
 pub(crate) fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
     let (net, prefix) = crate::network_of(std::net::IpAddr::V4(net), prefix);
     let _ = Command::new("route").args(["-q", "delete", "-net", &format!("{net}/{prefix}"), "-interface", "utun5"]).output();

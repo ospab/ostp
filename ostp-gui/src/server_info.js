@@ -33,6 +33,10 @@ export function normalizeServerInfo(raw) {
     };
     if (s.version || s.carriers.length || s.log_privacy || s.ipv6 != null || s.dns_filtering != null) out.server = s;
   }
+  // Whether this key has rooms here: what decides if the app offers the Rooms page.
+  if (isObj(v.rooms) && typeof v.rooms.available === 'boolean') {
+    out.rooms = { available: v.rooms.available, user_rooms: v.rooms.user_rooms === true };
+  }
   if (isObj(v.key)) {
     const k = {
       used_bytes: num(v.key.used_bytes), limit_bytes: num(v.key.limit_bytes),

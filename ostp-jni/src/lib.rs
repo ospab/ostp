@@ -239,6 +239,8 @@ fn start_client_impl(mut env: JNIEnv, config_json: &JString, fd: jni::sys::jint)
         queue_ms: portable_atomic::AtomicU32::new(0),
     });
 
+    // The VPN interface is a TUN, whatever the config's mode says: rooms work.
+    ostp_client::rooms::assume_tun(true);
     let bridge = match Bridge::new(&config, Arc::clone(&metrics)) {
         Ok(b) => b,
         Err(e) => {
@@ -429,6 +431,86 @@ pub extern "system" fn Java_net_ostp_client_OstpClientSdk_getServerInfo(mut env:
 pub extern "system" fn Java_net_ostp_client_OstpClientSdk_requestServerInfo(_env: JNIEnv, _class: JClass) -> jboolean {
     guarded!("requestServerInfo", jni::sys::JNI_FALSE, {
         if ostp_client::app::request_server_info() {
+            jni::sys::JNI_TRUE
+        } else {
+            jni::sys::JNI_FALSE
+        }
+    })
+}
+
+/// The rooms of the running tunnel as JSON (`ostp_client::rooms::RoomsState`),
+/// or "" with no tunnel.
+#[no_mangle]
+pub extern "system" fn Java_net_ostp_client_OstpClientSdk_roomsState(mut env: JNIEnv, _class: JClass) -> jstring {
+    guarded!("roomsState", panic_jstring(&mut env), {
+        let text = ostp_client::rooms::status_json().to_string();
+        match env.new_string(text.replace('\0', "")) {
+            Ok(s) => s.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+/// A request of the Rooms page as JSON (`{"op": "join", ...}`); waits for the
+/// answer (call it off the main thread) and returns it as JSON
+/// (`{"ok":..,"code":..,"message":..}`).
+#[no_mangle]
+pub extern "system" fn Java_net_ostp_client_OstpClientSdk_roomsRequest(mut env: JNIEnv, _class: JClass, request: JString) -> jstring {
+    guarded!("roomsRequest", panic_jstring(&mut env), {
+        let text: String = match env.get_string(&request) {
+            Ok(s) => s.into(),
+            Err(_) => String::new(),
+        };
+        let reply = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) => ostp_client::rooms::call_json(&v, std::time::Duration::from_secs(25)),
+            Err(_) => serde_json::json!({ "ok": false, "code": "bad_request", "message": "The request is not JSON." }),
+        };
+        match env.new_string(reply.to_string().replace('\0', "")) {
+            Ok(s) => s.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+/// The display name for rooms; "" when it is accepted, else why not.
+#[no_mangle]
+pub extern "system" fn Java_net_ostp_client_OstpClientSdk_roomsSetNick(mut env: JNIEnv, _class: JClass, nick: JString) -> jstring {
+    guarded!("roomsSetNick", panic_jstring(&mut env), {
+        let text: String = match env.get_string(&nick) {
+            Ok(s) => s.into(),
+            Err(_) => String::new(),
+        };
+        let answer = match ostp_client::rooms::set_nick(&text) {
+            Ok(_) => String::new(),
+            Err(e) => e,
+        };
+        match env.new_string(answer.replace('\0', "")) {
+            Ok(s) => s.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
+}
+
+/// Which room address the app's VPN interface carries ("" none); see
+/// `ostp_client::rooms::set_interface_address`.
+#[no_mangle]
+pub extern "system" fn Java_net_ostp_client_OstpClientSdk_roomsInterfaceAddress(mut env: JNIEnv, _class: JClass, addr: JString) -> jboolean {
+    guarded!("roomsInterfaceAddress", jni::sys::JNI_FALSE, {
+        let text: String = match env.get_string(&addr) {
+            Ok(s) => s.into(),
+            Err(_) => String::new(),
+        };
+        ostp_client::rooms::set_interface_address(text.trim().parse().ok());
+        jni::sys::JNI_TRUE
+    })
+}
+
+/// The VPN interface was established again; the running tunnel moves to this
+/// descriptor (the room's address and route are on it). False when no tunnel runs.
+#[no_mangle]
+pub extern "system" fn Java_net_ostp_client_OstpClientSdk_swapTunFd(_env: JNIEnv, _class: JClass, fd: jni::sys::jint) -> jboolean {
+    guarded!("swapTunFd", jni::sys::JNI_FALSE, {
+        if ostp_client::tunnel::native_handler::swap_tun_fd(fd) {
             jni::sys::JNI_TRUE
         } else {
             jni::sys::JNI_FALSE

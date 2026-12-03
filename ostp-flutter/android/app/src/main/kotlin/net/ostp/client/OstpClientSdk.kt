@@ -116,4 +116,39 @@ object OstpClientSdk {
     @Keep
     @JvmStatic
     external fun requestServerInfo(): Boolean
+
+    /**
+     * The rooms of the running tunnel as JSON (whether the server offers them,
+     * the list, the room this client is in), or "" with no tunnel.
+     */
+    @Keep
+    @JvmStatic
+    external fun roomsState(): String
+
+    /**
+     * A request of the Rooms page as JSON (op: list, join, create, leave,
+     * passwd, kick, delete). Waits for the answer: call it off the main
+     * thread. Returns {"ok", "code", "message"} as JSON.
+     */
+    @Keep
+    @JvmStatic
+    external fun roomsRequest(request: String): String
+
+    /** The display name for rooms; "" when it is accepted, else why not. */
+    @Keep
+    @JvmStatic
+    external fun roomsSetNick(nick: String): String
+
+    /** Which room address the VPN interface carries now ("" none). */
+    @Keep
+    @JvmStatic
+    external fun roomsInterfaceAddress(addr: String): Boolean
+
+    /**
+     * The VPN interface was established again with the room's address and
+     * route; the running tunnel moves to this descriptor. False without a tunnel.
+     */
+    @Keep
+    @JvmStatic
+    external fun swapTunFd(fd: Int): Boolean
 }

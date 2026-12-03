@@ -39,6 +39,10 @@ enum HelperMsg {
     /// arrives or changes; an older helper never sends it.
     #[serde(rename = "server_info")]
     ServerInfo { json: String },
+    /// The rooms of the tunnel as JSON, when they change.
+    Rooms { json: String },
+    /// The answer to a rooms request, as JSON.
+    Roomsreply { id: u64, json: String },
 }
 
 // ── Application state ─────────────────────────────────────────────────────────
@@ -559,6 +563,83 @@ async fn get_server_info(state: tauri::State<'_, AppState>) -> Result<Option<Str
     }
 }
 
+/// The rooms of the running tunnel as JSON (`ostp_client::rooms::RoomsState`:
+/// whether the server offers rooms, the list, the room the client is in), or
+/// `None` with no tunnel. With the helper, it is what the helper last passed on.
+#[tauri::command]
+async fn rooms_state(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+    let guard = state.0.lock().await;
+    match &guard.tunnel {
+        None => Ok(None),
+        Some(TunnelHandle::InProcess(_)) => Ok(Some(ostp_client::rooms::status_json().to_string())),
+        Some(TunnelHandle::Helper(h)) => Ok(h.pipe_state.lock().await.rooms.clone()),
+    }
+}
+
+/// A request of the Rooms page: `{"op": "list" | "join" | "create" | "leave" |
+/// "passwd" | "kick" | "delete", ...}`. The answer is `{ok, code, message}`.
+#[tauri::command]
+async fn rooms_request(req: serde_json::Value, state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    enum Route {
+        None,
+        InProcess,
+        Helper(tokio::sync::mpsc::Sender<String>, String, Arc<Mutex<HelperPipeState>>),
+    }
+    let route = {
+        let guard = state.0.lock().await;
+        match &guard.tunnel {
+            None => Route::None,
+            Some(TunnelHandle::InProcess(_)) => Route::InProcess,
+            Some(TunnelHandle::Helper(h)) => Route::Helper(h.cmd_tx.clone(), h.token.clone(), h.pipe_state.clone()),
+        }
+    };
+    match route {
+        Route::None => Ok(serde_json::json!({ "ok": false, "code": "not_connected", "message": "Not connected to a server." })),
+        Route::InProcess => tokio::task::spawn_blocking(move || ostp_client::rooms::call_json(&req, std::time::Duration::from_secs(25)))
+            .await
+            .map_err(|e| e.to_string()),
+        Route::Helper(cmd_tx, token, pipe_state) => {
+            let id = ROOM_REQUEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            pipe_state.lock().await.room_waiters.insert(id, tx);
+            let cmd = serde_json::json!({ "cmd": "rooms", "id": id, "req": req, "token": token }).to_string();
+            if let Err(e) = send_to_helper(&cmd_tx, format!("{cmd}\n")).await {
+                pipe_state.lock().await.room_waiters.remove(&id);
+                return Err(e);
+            }
+            match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+                Ok(Ok(v)) if !v.is_null() => Ok(v),
+                _ => {
+                    pipe_state.lock().await.room_waiters.remove(&id);
+                    Ok(serde_json::json!({ "ok": false, "code": "timeout", "message": "The server did not answer." }))
+                }
+            }
+        }
+    }
+}
+
+/// The display name other members of a room see. Checked here; kept by the app
+/// in its settings and given to the core at every start (`room_nick`).
+#[tauri::command]
+async fn rooms_set_nick(nick: String, state: tauri::State<'_, AppState>) -> Result<String, String> {
+    let nick = nick.trim().to_string();
+    if !ostp_client::rooms::valid_nick(&nick) {
+        return Err(format!("A display name is 1 to {} letters, digits, spaces, - and _.", ostp_client::rooms::NICK_MAX));
+    }
+    let guard = state.0.lock().await;
+    match &guard.tunnel {
+        None => {}
+        Some(TunnelHandle::InProcess(_)) => {
+            let _ = ostp_client::rooms::set_nick(&nick);
+        }
+        Some(TunnelHandle::Helper(h)) => {
+            let cmd = serde_json::json!({ "cmd": "roomnick", "nick": nick, "token": h.token }).to_string();
+            send_to_helper(&h.cmd_tx, format!("{cmd}\n")).await?;
+        }
+    }
+    Ok(nick)
+}
+
 /// Asks the connected server for a fresh copy of that information; true when
 /// the request was sent (false with no tunnel, or a server without it).
 #[tauri::command]
@@ -968,7 +1049,7 @@ async fn start_tun_via_helper(
     }).to_string();
 
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<String>(16);
-    let pipe_state = Arc::new(Mutex::new(HelperPipeState { connection_state: 1, bytes_sent: 0, bytes_recv: 0, rtt_ms: 0, queue_ms: 0, error_msg: None, server_info: None }));
+    let pipe_state = Arc::new(Mutex::new(HelperPipeState { connection_state: 1, bytes_sent: 0, bytes_recv: 0, rtt_ms: 0, queue_ms: 0, error_msg: None, server_info: None, rooms: None, room_waiters: Default::default() }));
     let state_for_task = pipe_state.clone();
 
     tokio::spawn(async move {
@@ -990,6 +1071,12 @@ async fn start_tun_via_helper(
                             HelperMsg::Status { value } => s.connection_state = value,
                             HelperMsg::Metrics { bytes_sent, bytes_recv, rtt_ms, queue_ms } => { s.bytes_sent = bytes_sent; s.bytes_recv = bytes_recv; s.rtt_ms = rtt_ms; s.queue_ms = queue_ms; }
                             HelperMsg::ServerInfo { json } => s.server_info = Some(json),
+                            HelperMsg::Rooms { json } => s.rooms = Some(json),
+                            HelperMsg::Roomsreply { id, json } => {
+                                if let Some(tx) = s.room_waiters.remove(&id) {
+                                    let _ = tx.send(serde_json::from_str(&json).unwrap_or(serde_json::Value::Null));
+                                }
+                            }
                             HelperMsg::Error { message } => { 
                                 s.connection_state = 0; 
                                 s.error_msg = Some(message.clone());
@@ -1027,7 +1114,13 @@ struct HelperPipeState {
     queue_ms: u32,
     error_msg: Option<String>,
     server_info: Option<String>,
+    /// The rooms of the tunnel the helper reported, as JSON.
+    rooms: Option<String>,
+    /// Requests of the Rooms page waiting for the helper's answer, by id.
+    room_waiters: std::collections::HashMap<u64, tokio::sync::oneshot::Sender<serde_json::Value>>,
 }
+
+static ROOM_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Executable name of the ostpd for the current platform.
 ///
@@ -1505,7 +1598,7 @@ pub fn run() {
             }
             _ => {}
         })
-        .invoke_handler(tauri::generate_handler![start_tunnel, stop_tunnel, reload_tunnel, get_tunnel_status, get_metrics, save_config, get_wintun_install_path, set_autostart, generate_qr, decode_qr, fetch_subscription, get_server_info, request_server_info, run_prober_matrix, run_prober_ttl, run_dpi_battery, app_build_tag, check_updates, install_update, servers::servers_list, servers::server_add, servers::server_rename, servers::server_remove, servers::server_probe, servers::server_install, servers::server_manage, servers::server_action, servers::server_open_panel])
+        .invoke_handler(tauri::generate_handler![start_tunnel, stop_tunnel, reload_tunnel, get_tunnel_status, get_metrics, save_config, get_wintun_install_path, set_autostart, generate_qr, decode_qr, fetch_subscription, get_server_info, request_server_info, rooms_state, rooms_request, rooms_set_nick, run_prober_matrix, run_prober_ttl, run_dpi_battery, app_build_tag, check_updates, install_update, servers::servers_list, servers::server_add, servers::server_rename, servers::server_remove, servers::server_probe, servers::server_install, servers::server_manage, servers::server_action, servers::server_open_panel])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

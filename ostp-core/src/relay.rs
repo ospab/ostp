@@ -37,28 +37,24 @@ pub enum RelayMessage {
     /// `server_info_messages`), `more` = further pieces follow. The JSON is
     /// split so each piece fits one datagram; stream 0 keeps them in order.
     ServerInfo { more: bool, chunk: Vec<u8> },
-    /// Client to server, first message of a stream of its own: "put me in this
-    /// room". Only after both sides announced FEATURE_ROOMS. The server answers
-    /// `RoomJoined`, or `Error` (no such room, not a member, no rooms on this
-    /// server). The stream then lives as long as the membership: the server
-    /// pushes `RoomPeer` on it as members come and go, and `RoomData` flows both
-    /// ways. Closing the stream leaves the room.
-    RoomJoin(String),
-    /// Server to client, on the room stream: this member's address in the room
-    /// network (`addr`, inside `addr/prefix`) and the room's ports as
-    /// `udp/34197`. Sent again when either changes (a reloaded config).
-    RoomJoined { addr: std::net::Ipv4Addr, prefix: u8, ports: Vec<String> },
-    /// Server to client, on the room stream: another member of the room, with
-    /// whether it is joined now. One per member after `RoomJoined`, then one
-    /// whenever a member joins or leaves.
-    RoomPeer { addr: std::net::Ipv4Addr, online: bool, name: String },
-    /// A UDP datagram between two members, on the room stream of the member it
-    /// concerns. `peer` is the other member's room address and `peer_port` its
-    /// flow (the sender's source port as the server numbers it: a joiner's
-    /// program reaches the host through plain `UdpData`, which has no source
-    /// port); `port` is the port on the host. To the host: from `peer`. From
-    /// the host: the answer to `peer`.
-    RoomData { peer: std::net::Ipv4Addr, peer_port: u16, port: u16, data: Vec<u8> },
+    /// Client to server: a room request, as JSON (`{"op":"list"}`,
+    /// `{"op":"join","name":...}` and so on, see the server's `rooms`). Only
+    /// after both sides announced FEATURE_ROOMS. `join` is the first message
+    /// of a stream of its own (the room stream: the membership lives as long
+    /// as it does, and `RoomPacket` flows on it); the other requests go on
+    /// stream 0. A request is one datagram (at most `ROOM_REQUEST_MAX` bytes).
+    RoomRequest(Vec<u8>),
+    /// Server to client: one piece of a room answer or news, as JSON
+    /// (`{"ev":"joined",...}`, `{"ev":"list",...}`, `{"ev":"result",...}`).
+    /// `more`: further pieces follow (a list of rooms may not fit a datagram);
+    /// pieces of one document come in order on one stream. Split with
+    /// `room_event_messages`, put back together with `ServerInfoAssembler`.
+    RoomEvent { more: bool, chunk: Vec<u8> },
+    /// A whole IPv4 packet between two members of a room, on the room stream
+    /// of the member it concerns: from the sender's TUN to the server, and
+    /// from the server to the member that owns the destination address. An
+    /// unsequenced datagram in v6 (like UDP: never resent, may be lost).
+    RoomPacket(Vec<u8>),
 }
 
 /// `RelayMessage::Abort` reasons.
@@ -76,16 +72,16 @@ pub const FEATURE_FLOW_CONTROL: u32 = 1;
 /// flow control needs no negotiation: a server that predates the bit answers
 /// without it, and the client then never sends `InfoRequest`.
 pub const FEATURE_SERVER_INFO: u32 = 2;
-/// The server knows `RoomJoin` and the room frames. Announced by a client
-/// only when its user asked to join a room; a server without rooms still
-/// answers the bit and refuses the join with an explicit `Error`.
+/// The server knows the room frames (`RoomRequest`, `RoomEvent`, `RoomPacket`). A client
+/// announces it always; a server answers it only when it has rooms (the
+/// owner's, or ones users make), which an app learns inside the tunnel.
 pub const FEATURE_ROOMS: u32 = 4;
-/// Most ports a room lists, and the longest name of a room or a member.
-pub const ROOM_MAX_PORTS: usize = 16;
-pub const ROOM_NAME_MAX: usize = 64;
-/// Bytes a `RoomData` adds around its payload: tag, two addresses' worth of
-/// ports and the length.
-pub const ROOM_DATA_OVERHEAD: usize = 1 + 4 + 2 + 2 + 2;
+/// The longest `RoomRequest`, in bytes (a name, a password, a few flags).
+pub const ROOM_REQUEST_MAX: usize = 1024;
+/// Bytes a `RoomPacket` adds around its packet: tag and length.
+pub const ROOM_PACKET_OVERHEAD: usize = 3;
+/// Bytes a `RoomEvent` piece adds around its chunk: tag, flag and length.
+pub const ROOM_EVENT_OVERHEAD: usize = 4;
 /// The largest server-info JSON a client accepts, in bytes.
 pub const SERVER_INFO_MAX: usize = 32 << 10;
 /// Bytes a `ServerInfo` piece adds around its chunk: tag, flag and length.
@@ -121,30 +117,13 @@ impl RelayMessage {
                 out.extend_from_slice(&encode_with_len(0, chunk)[1..]);
                 out
             }
-            RelayMessage::RoomJoin(name) => encode_with_len(16, name.as_bytes()),
-            RelayMessage::RoomJoined { addr, prefix, ports } => {
-                let mut out = vec![17];
-                out.extend_from_slice(&addr.octets());
-                out.push(*prefix);
-                out.extend_from_slice(&encode_with_len(0, ports.join(",").as_bytes())[1..]);
+            RelayMessage::RoomRequest(json) => encode_with_len(16, json),
+            RelayMessage::RoomEvent { more, chunk } => {
+                let mut out = vec![17, u8::from(*more)];
+                out.extend_from_slice(&encode_with_len(0, chunk)[1..]);
                 out
             }
-            RelayMessage::RoomPeer { addr, online, name } => {
-                let mut out = vec![18];
-                out.extend_from_slice(&addr.octets());
-                out.push(u8::from(*online));
-                out.extend_from_slice(&encode_with_len(0, name.as_bytes())[1..]);
-                out
-            }
-            RelayMessage::RoomData { peer, peer_port, port, data } => {
-                let mut out = Vec::with_capacity(ROOM_DATA_OVERHEAD + data.len());
-                out.push(19);
-                out.extend_from_slice(&peer.octets());
-                out.extend_from_slice(&peer_port.to_be_bytes());
-                out.extend_from_slice(&port.to_be_bytes());
-                out.extend_from_slice(&encode_with_len(0, data)[1..]);
-                out
-            }
+            RelayMessage::RoomPacket(packet) => encode_with_len(18, packet),
             RelayMessage::UdpData(addr, data) => {
                 let addr_bytes = addr.as_bytes();
                 let mut buf = Vec::with_capacity(1 + 2 + addr_bytes.len() + 2 + data.len());
@@ -220,34 +199,13 @@ impl RelayMessage {
                 let chunk = decode_with_len(&input[2..])?.to_vec();
                 Ok(RelayMessage::ServerInfo { more: flag & 1 != 0, chunk })
             }
-            16 => {
-                let payload = decode_with_len(&input[1..])?;
-                let name = String::from_utf8(payload.to_vec()).map_err(|_| anyhow!("invalid utf8 in room name"))?;
-                Ok(RelayMessage::RoomJoin(name))
-            }
+            16 => Ok(RelayMessage::RoomRequest(decode_with_len(&input[1..])?.to_vec())),
             17 => {
-                if input.len() < 6 { return Err(anyhow!("room address too short")); }
-                let addr = std::net::Ipv4Addr::new(input[1], input[2], input[3], input[4]);
-                let text = String::from_utf8(decode_with_len(&input[6..])?.to_vec())
-                    .map_err(|_| anyhow!("invalid utf8 in room ports"))?;
-                let ports = text.split(',').filter(|p| !p.is_empty()).map(str::to_string).collect();
-                Ok(RelayMessage::RoomJoined { addr, prefix: input[5].min(32), ports })
+                let flag = *input.get(1).ok_or_else(|| anyhow!("room event piece too short"))?;
+                let chunk = decode_with_len(&input[2..])?.to_vec();
+                Ok(RelayMessage::RoomEvent { more: flag & 1 != 0, chunk })
             }
-            18 => {
-                if input.len() < 6 { return Err(anyhow!("room peer too short")); }
-                let addr = std::net::Ipv4Addr::new(input[1], input[2], input[3], input[4]);
-                let name = String::from_utf8(decode_with_len(&input[6..])?.to_vec())
-                    .map_err(|_| anyhow!("invalid utf8 in room peer name"))?;
-                Ok(RelayMessage::RoomPeer { addr, online: input[5] & 1 != 0, name })
-            }
-            19 => {
-                if input.len() < 9 { return Err(anyhow!("room data too short")); }
-                let peer = std::net::Ipv4Addr::new(input[1], input[2], input[3], input[4]);
-                let peer_port = u16::from_be_bytes([input[5], input[6]]);
-                let port = u16::from_be_bytes([input[7], input[8]]);
-                let data = decode_with_len(&input[9..])?.to_vec();
-                Ok(RelayMessage::RoomData { peer, peer_port, port, data })
-            }
+            18 => Ok(RelayMessage::RoomPacket(decode_with_len(&input[1..])?.to_vec())),
             11 | 12 => {
                 let payload = decode_with_len(&input[1..])?;
                 let value = u32::from_be_bytes(payload.try_into().map_err(|_| anyhow!("invalid flow control payload"))?);
@@ -269,6 +227,20 @@ pub fn server_info_messages(json: &[u8], max_payload: usize) -> Vec<RelayMessage
     json.chunks(size)
         .enumerate()
         .map(|(i, c)| RelayMessage::ServerInfo { more: i + 1 < count, chunk: c.to_vec() })
+        .collect()
+}
+
+/// `json` as `RoomEvent` pieces that each fit a datagram carrying at most
+/// `max_payload` bytes; the last one has `more: false`.
+pub fn room_event_messages(json: &[u8], max_payload: usize) -> Vec<RelayMessage> {
+    let size = max_payload.saturating_sub(ROOM_EVENT_OVERHEAD).clamp(1, u16::MAX as usize);
+    if json.is_empty() {
+        return vec![RelayMessage::RoomEvent { more: false, chunk: Vec::new() }];
+    }
+    let count = json.len().div_ceil(size);
+    json.chunks(size)
+        .enumerate()
+        .map(|(i, c)| RelayMessage::RoomEvent { more: i + 1 < count, chunk: c.to_vec() })
         .collect()
 }
 
@@ -403,30 +375,46 @@ mod tests {
 
     #[test]
     fn room_frames_round_trip_and_are_new_tags() {
-        let addr = std::net::Ipv4Addr::new(10, 88, 3, 4);
         let all = [
-            RelayMessage::RoomJoin("factorio".into()),
-            RelayMessage::RoomJoined { addr, prefix: 16, ports: vec!["udp/34197".into(), "udp/27015".into()] },
-            RelayMessage::RoomJoined { addr, prefix: 16, ports: vec![] },
-            RelayMessage::RoomPeer { addr, online: true, name: "bob".into() },
-            RelayMessage::RoomPeer { addr, online: false, name: String::new() },
-            RelayMessage::RoomData { peer: addr, peer_port: 40001, port: 34197, data: vec![9, 8, 7] },
-            RelayMessage::RoomData { peer: addr, peer_port: 0, port: 1, data: vec![] },
+            RelayMessage::RoomRequest(br#"{"op":"list"}"#.to_vec()),
+            RelayMessage::RoomRequest(Vec::new()),
+            RelayMessage::RoomEvent { more: true, chunk: b"{\"ev\":".to_vec() },
+            RelayMessage::RoomEvent { more: false, chunk: Vec::new() },
+            RelayMessage::RoomPacket(vec![0x45, 0, 0, 20, 9, 8, 7]),
+            RelayMessage::RoomPacket(Vec::new()),
         ];
         for msg in all {
             let wire = msg.encode();
-            assert!((16..=19).contains(&wire[0]), "room frames use the tags 16 to 19");
+            assert!((16..=18).contains(&wire[0]), "room frames use the tags 16 to 18");
             let back = RelayMessage::decode(&wire).unwrap();
             assert_eq!(format!("{back:?}"), format!("{msg:?}"));
         }
-        let data = RelayMessage::RoomData { peer: addr, peer_port: 1, port: 2, data: vec![0; 100] }.encode();
-        assert_eq!(data.len(), ROOM_DATA_OVERHEAD + 100);
+        let packet = RelayMessage::RoomPacket(vec![0; 100]).encode();
+        assert_eq!(packet.len(), ROOM_PACKET_OVERHEAD + 100);
         // Truncated frames are errors, never panics.
-        for bad in [&[16u8][..], &[17, 10, 88], &[18, 10, 88, 0, 1], &[19, 10, 88, 0, 1, 0, 1, 0], &[19, 10, 88, 0, 1, 0, 1, 0, 2, 0, 9, 1]] {
+        for bad in [&[16u8][..], &[17], &[17, 1], &[18, 0, 9, 1]] {
             assert!(RelayMessage::decode(bad).is_err());
         }
         // An older peer's decoder knows nothing of these tags and says so.
         assert_eq!(FEATURE_ROOMS & (FEATURE_FLOW_CONTROL | FEATURE_SERVER_INFO), 0);
+    }
+
+    #[test]
+    fn room_events_split_to_the_datagram_and_assemble() {
+        let json = vec![b'x'; 5000];
+        let pieces = room_event_messages(&json, 1100);
+        assert!(pieces.len() > 4);
+        let mut asm = ServerInfoAssembler::default();
+        let mut whole = None;
+        for p in &pieces {
+            let wire = p.encode();
+            assert!(wire.len() <= 1100);
+            match RelayMessage::decode(&wire).unwrap() {
+                RelayMessage::RoomEvent { more, chunk } => whole = asm.push(more, &chunk),
+                _ => panic!("expected RoomEvent"),
+            }
+        }
+        assert_eq!(whole.unwrap().len(), 5000);
     }
 
     #[test]

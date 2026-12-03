@@ -336,22 +336,25 @@ class OstpVpnService : VpnService() {
         currentAddresses = emptySet()
     }
 
-    private fun startVpn(configJson: String) {
-        if (vpnInterface != null) {
-            // Already up: a second START changes nothing.
-            isStarting = false
-            OstpTileService.refresh()
-            return
-        }
+    // The config of the running tunnel, to establish the interface again.
+    private var configJsonInUse: String? = null
+    // The room address and prefix the VPN interface carries now (null: none).
+    private var roomOnInterface: Pair<String, Int>? = null
 
-        acquireWakeLock()
-        profileName = OstpTileService.profileName(configJson)
+    private fun networkOf(addr: String, prefix: Int): String {
+        val v = addr.split(".").fold(0L) { acc, part -> acc * 256 + part.toLong() }
+        val mask = if (prefix == 0) 0L else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+        val n = v and mask
+        return "${(n shr 24) and 255}.${(n shr 16) and 255}.${(n shr 8) and 255}.${n and 255}"
+    }
 
-        try {
-            val json = org.json.JSONObject(configJson)
-            val dnsServer = json.optString("dns_server", "1.1.1.1")
-            val localProxy = json.optJSONObject("local_proxy")?.optString("bind_addr", "127.0.0.1:1088") ?: "127.0.0.1:1088"
-
+    /**
+     * Establishes the VPN interface. With [room], the member's address in the
+     * room network is on it, and the network has a route: Android sets
+     * addresses only here, so joining a room establishes the interface again.
+     */
+    private fun establishInterface(json: org.json.JSONObject, room: Pair<String, Int>?): ParcelFileDescriptor? {
+        val dnsServer = json.optString("dns_server", "1.1.1.1")
             val builder = Builder()
                 .setSession("OSTP Tunnel")
                 .addAddress("10.1.0.2", 24)
@@ -414,7 +417,77 @@ class OstpVpnService : VpnService() {
             }
 
             // null means the consent was revoked or another VPN app is now the active one.
-            vpnInterface = builder.establish()
+            if (room != null) {
+                builder.addAddress(room.first, room.second)
+                builder.addRoute(networkOf(room.first, room.second), room.second)
+            }
+            // null means the consent was revoked or another VPN app is now the active one.
+            return builder.establish()
+    }
+
+    /**
+     * The core joined (or left) a room: the interface is established again with
+     * the member's room address and the route, and the running tunnel moves to
+     * it. The connection to the server stays up; connections of programs that
+     * were open are dropped, a short blip. Main thread.
+     */
+    private fun applyRoomInterface(from: java.util.concurrent.ScheduledExecutorService, want: Pair<String, Int>?) {
+        if (from !== watcher || !isRunning || want == roomOnInterface) return
+        val configJson = configJsonInUse ?: return
+        try {
+            val fresh = establishInterface(org.json.JSONObject(configJson), want) ?: return
+            try {
+                android.system.Os.fcntlInt(fresh.fileDescriptor, android.system.OsConstants.F_SETFD, 0)
+            } catch (e: Throwable) {
+                Log.e("OstpVpnService", "Failed to clear O_CLOEXEC", e)
+            }
+            if (OstpClientSdk.swapTunFd(fresh.fd)) {
+                val old = vpnInterface
+                vpnInterface = fresh
+                roomOnInterface = want
+                OstpClientSdk.roomsInterfaceAddress(want?.first ?: "")
+                try { old?.close() } catch (_: IOException) {}
+                Log.i("OstpVpnService", "VPN interface established again, room address: ${want?.first ?: "none"}")
+            } else {
+                fresh.close()
+            }
+        } catch (e: Throwable) {
+            Log.e("OstpVpnService", "Could not establish the VPN interface again", e)
+        }
+    }
+
+    /** The room address and prefix the core says this client has, or null. */
+    private fun roomAddressOfCore(): Pair<String, Int>? {
+        return try {
+            val cur = org.json.JSONObject(OstpClientSdk.roomsState()).optJSONObject("current") ?: return null
+            if (!cur.optBoolean("joined", false)) return null
+            val addr = cur.optString("address", "")
+            val prefix = cur.optString("network", "").substringAfter('/', "").toIntOrNull() ?: return null
+            if (addr.isEmpty()) null else Pair(addr, prefix)
+        } catch (e: Throwable) {
+            null
+        }
+    }
+
+    private fun startVpn(configJson: String) {
+        if (vpnInterface != null) {
+            // Already up: a second START changes nothing.
+            isStarting = false
+            OstpTileService.refresh()
+            return
+        }
+
+        acquireWakeLock()
+        profileName = OstpTileService.profileName(configJson)
+
+        try {
+            val json = org.json.JSONObject(configJson)
+            val dnsServer = json.optString("dns_server", "1.1.1.1")
+            val localProxy = json.optJSONObject("local_proxy")?.optString("bind_addr", "127.0.0.1:1088") ?: "127.0.0.1:1088"
+
+            configJsonInUse = configJson
+            roomOnInterface = null
+            vpnInterface = establishInterface(json, null)
             val fd = vpnInterface?.fd ?: throw Exception("The system gave no VPN interface. The permission may have been revoked.")
             
             // CRITICAL: Clear O_CLOEXEC so the child process inherits the TUN file descriptor
@@ -470,6 +543,11 @@ class OstpVpnService : VpnService() {
                 -1
             }
             if (state >= 0) mainHandler.post { onCoreState(ex, state) }
+            // A room joined or left: the interface carries its address.
+            if (state == 2) {
+                val want = roomAddressOfCore()
+                mainHandler.post { applyRoomInterface(ex, want) }
+            }
         }, 1, 1, java.util.concurrent.TimeUnit.SECONDS)
     }
 
@@ -505,6 +583,8 @@ class OstpVpnService : VpnService() {
     }
 
     private fun stopVpn() {
+        configJsonInUse = null
+        roomOnInterface = null
         isRunning = false
         isStarting = false
         localProxyAddr = ""

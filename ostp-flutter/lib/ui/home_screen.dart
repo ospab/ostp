@@ -13,6 +13,7 @@ import '../models/ostp_profile.dart';
 import '../models/share_link.dart';
 import '../models/stop_reason.dart';
 import '../models/server_info.dart';
+import '../models/rooms.dart' show cleanNick, roomNickKey;
 import '../models/subscription.dart';
 import '../services/updates.dart' as updates;
 import 'dns_notice_dialog.dart';
@@ -289,6 +290,8 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
       },
       "dns_server": effectiveDnsServer,
       "tun_stack": tunStack,
+      // The display name in rooms, chosen on the Rooms page.
+      if (cleanNick(widget.prefs.getString(roomNickKey)) != null) "room_nick": cleanNick(widget.prefs.getString(roomNickKey)),
     };
   }
 

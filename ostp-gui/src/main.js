@@ -6,6 +6,7 @@ import { pinKey, pinAction } from './key_pin.js';
 import { initServers, renderServers, mountSshForm, confirmBox, fmtBytes } from './servers.js';
 import { renderMarkdown } from './markdown.js';
 import { normalizeServerInfo, subscriptionExpiry, expiryLabel, isKeyExpiredReason, LOG_PRIVACY_TEXT } from './server_info.js';
+import { cleanNick, cleanRoomName, roomsButtonVisible, normalizeRoomsState, roomErrorText, listRow, memberLabel, roomsView } from './rooms.js';
 
 // ── Tauri invoke shim ─────────────────────────────────────────────────
 let rawInvoke = () => Promise.resolve(null);
@@ -420,6 +421,8 @@ function setState(next) {
     }, 1000);
   }
   updateReconnectNotice();
+  // The Rooms button of a subscription exists only while connected.
+  if (settingsScreen.classList.contains('active')) renderSubs();
 }
 
 // ── POLLING ───────────────────────────────────────────────────────────
@@ -556,6 +559,8 @@ function buildConfig() {
     },
   };
   if (s.mtu) cfg.mtu = clampInt(s.mtu, 576, 1500, 1350);
+  // The display name in rooms, chosen by the user on the Rooms page.
+  if (cleanNick(s.roomNick)) cfg.room_nick = cleanNick(s.roomNick);
   // The server's key: with it the profile speaks protocol v6, without it v5.
   if (active.server_pk) cfg.server_pk = active.server_pk;
   return cfg;
@@ -708,7 +713,7 @@ async function handleToggle() {
 function showScreen(name) {
   const screens = {
     home: homeScreen, settings: settingsScreen, more: $('more-screen'), prober: $('prober-screen'),
-    welcome: $('welcome-screen'), servers: $('servers-screen'), server: $('server-screen'),
+    welcome: $('welcome-screen'), servers: $('servers-screen'), server: $('server-screen'), rooms: $('rooms-screen'),
   };
   Object.values(screens).forEach(s => s.classList.remove('active'));
   if (name === 'settings') {
@@ -720,6 +725,8 @@ function showScreen(name) {
     fillProberProfiles();
   } else if (name === 'servers') {
     renderServers();
+  } else if (name === 'rooms') {
+    enterRooms();
   }
   const target = screens[name] || homeScreen;
   target.classList.add('active');
@@ -1577,6 +1584,8 @@ function renderSubs() {
       open: !!q || groupOpen(s.id, all),
       unavailable: expired ? 'Unavailable: the key of this subscription expired' : '',
       actions: `
+        ${roomsButtonVisible({ connected: appState === 'connected', sessionSubId: sessionSubId(), subId: s.id, info: s.serverInfo })
+          ? `<button class="profile-action-btn sub-rooms" title="Rooms" aria-label="Rooms">${ICON_PEOPLE}</button>` : ''}
         <button class="profile-action-btn sub-info" title="Server information">${ICON_INFO}</button>
         <button class="profile-action-btn sub-refresh${refreshing.has(s.id) ? ' spinning' : ''}" title="Update subscription now">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
@@ -1589,6 +1598,7 @@ function renderSubs() {
         </button>`,
     });
     if (expired) card.classList.add('expired');
+    card.querySelector('.sub-rooms')?.addEventListener('click', () => showScreen('rooms'));
     card.querySelector('.sub-info').addEventListener('click', () => openServerInfo(s.id));
     card.querySelector('.sub-refresh').addEventListener('click', () => refreshSubscription(s.id));
     card.querySelector('.sub-share').addEventListener('click', () => showShare('Share subscription', s.url));
@@ -1611,6 +1621,333 @@ function renderSubs() {
     list.appendChild(none);
   }
 }
+
+// ── ROOMS ─────────────────────────────────────────────────────────────
+// A room is a private network between members who joined it on the server the
+// app is connected to. The button on a subscription's card exists only while
+// connected to a server whose info (said inside the tunnel) offers rooms.
+// Everything here asks the core (`rooms_state`, `rooms_request`); the page
+// shows what the core reports, not what was asked.
+const ICON_PEOPLE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>';
+const ICON_LOCK = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-label="Has a password"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
+const ROOMS_POLL_MS = 1000;
+const ROOMS_LIST_MS = 10000;
+let roomsState = null;
+let roomsTimer = null;
+let roomsDrawn = '';
+let roomsListAt = 0;
+let roomsBusy = false;
+
+const roomsActive = () => $('rooms-screen').classList.contains('active');
+
+async function roomsRequest(req) {
+  try {
+    return await invoke('rooms_request', { req });
+  } catch (e) {
+    return { ok: false, code: 'error', message: String(e?.message || e) };
+  }
+}
+
+async function pullRooms() {
+  try {
+    roomsState = normalizeRoomsState(await invoke('rooms_state'));
+  } catch {
+    roomsState = null;
+  }
+}
+
+function showRoomsProblem(text) {
+  const box = $('rooms-problem');
+  box.textContent = text || '';
+  box.classList.toggle('hidden', !text);
+}
+
+// What the core says went wrong with the room (it ended, a join was refused)
+// stays on the page until the next action.
+async function roomsTick() {
+  if (!roomsActive()) { stopRoomsPoll(); return; }
+  await pullRooms();
+  if (roomsActive() && roomsState?.available && !roomsState.current && Date.now() - roomsListAt > ROOMS_LIST_MS) {
+    roomsListAt = Date.now();
+    await roomsRequest({ op: 'list' });
+    await pullRooms();
+  }
+  renderRooms();
+}
+
+function startRoomsPoll() {
+  stopRoomsPoll();
+  roomsTimer = setInterval(roomsTick, ROOMS_POLL_MS);
+}
+
+function stopRoomsPoll() {
+  clearInterval(roomsTimer);
+  roomsTimer = null;
+}
+
+// The first visit asks for a display name before anything else is shown.
+async function enterRooms() {
+  showRoomsProblem('');
+  roomsDrawn = '';
+  roomsListAt = 0;
+  roomsState = null;
+  renderRooms();
+  if (!cleanNick(loadClientSettings().roomNick)) {
+    if (!await askNick({ first: true })) { showScreen('settings'); return; }
+  }
+  await pullRooms();
+  if (appState === 'connected' && roomsState?.available) {
+    roomsListAt = Date.now();
+    await roomsRequest({ op: 'list' });
+    await pullRooms();
+  }
+  renderRooms();
+  startRoomsPoll();
+}
+
+// Asks for the display name; resolves to the saved name, or null when the
+// user cancelled. The name is kept in the settings, given to the core, and
+// written to the config for the next start.
+function askNick({ first }) {
+  return new Promise(resolve => {
+    const modal = $('nick-modal');
+    const input = $('nick-input');
+    $('nick-title').textContent = first ? 'Choose a display name' : 'Your display name';
+    $('nick-error').textContent = '';
+    input.value = cleanNick(loadClientSettings().roomNick) || '';
+    $('btn-nick-save').textContent = 'Save name';
+    const done = v => {
+      modal.classList.add('hidden');
+      $('btn-nick-save').onclick = null;
+      $('btn-nick-cancel').onclick = null;
+      input.onkeydown = null;
+      resolve(v);
+    };
+    const save = async () => {
+      const nick = cleanNick(input.value);
+      if (!nick) { $('nick-error').textContent = 'A display name is 1 to 24 letters, digits, spaces, - and _.'; return; }
+      saveClientSettings({ ...loadClientSettings(), roomNick: nick });
+      try { await invoke('rooms_set_nick', { nick }); } catch { /* no tunnel yet: it is given at the next start */ }
+      persistConfig();
+      if (!first) showToast('Saved. It applies the next time you join a room.', 'ok');
+      done(nick);
+    };
+    $('btn-nick-save').onclick = save;
+    $('btn-nick-cancel').onclick = () => done(null);
+    input.onkeydown = e => { if (e.key === 'Enter') save(); else if (e.key === 'Escape') done(null); };
+    modal.classList.remove('hidden');
+    input.focus();
+  });
+}
+
+// A password for one room; resolves to it, or null on cancel.
+function askRoomPassword({ title, text, ok }) {
+  return new Promise(resolve => {
+    const modal = $('room-pass-modal');
+    const input = $('room-pass-input');
+    $('room-pass-title').textContent = title;
+    $('room-pass-text').textContent = text || '';
+    $('room-pass-error').textContent = '';
+    $('btn-room-pass-ok').textContent = ok;
+    input.value = '';
+    const done = v => {
+      modal.classList.add('hidden');
+      $('btn-room-pass-ok').onclick = null;
+      $('btn-room-pass-cancel').onclick = null;
+      input.onkeydown = null;
+      resolve(v);
+    };
+    const accept = () => {
+      if (!input.value) { $('room-pass-error').textContent = 'Type the password.'; return; }
+      done(input.value);
+    };
+    $('btn-room-pass-ok').onclick = accept;
+    $('btn-room-pass-cancel').onclick = () => done(null);
+    input.onkeydown = e => { if (e.key === 'Enter') accept(); else if (e.key === 'Escape') done(null); };
+    modal.classList.remove('hidden');
+    input.focus();
+  });
+}
+
+function setHidden(id, hidden) { $(id).classList.toggle('hidden', !!hidden); }
+
+function renderRooms() {
+  const settings = loadClientSettings();
+  const view = roomsView({ settings, state: roomsState, connected: appState === 'connected' });
+  const key = JSON.stringify([view, roomsState, appState]);
+  if (key === roomsDrawn) return;
+  roomsDrawn = key;
+  setHidden('rooms-current', view !== 'room');
+  setHidden('rooms-lobby', view !== 'lobby');
+  const notes = {
+    'nick': '',
+    'not-connected': 'Connect to a server to use its rooms.',
+    'needs-tun': 'Rooms work in TUN mode only. Turn on TUN mode in the settings and connect again.',
+    'unavailable': 'This server has no rooms for you.',
+  };
+  $('rooms-note').textContent = notes[view] || '';
+  setHidden('rooms-note', !notes[view]);
+  // What the core says ended the room or refused it.
+  if (roomsState?.problem?.message) showRoomsProblem(roomsState.problem.message);
+  if (view === 'room') renderCurrentRoom(roomsState.current);
+  if (view === 'lobby') renderLobby(roomsState);
+}
+
+function renderCurrentRoom(c) {
+  $('room-cur-name').textContent = c.name;
+  const state = $('room-cur-state');
+  state.textContent = c.joining ? 'Joining…' : '';
+  setHidden('room-cur-state', !c.joining);
+  $('room-cur-addr').textContent = c.address || '-';
+  $('room-cur-net').textContent = c.network || '-';
+  $('room-cur-me').textContent = c.me || '-';
+  $('room-cur-ports').textContent = c.ports.length ? c.ports.join(', ') : 'everything';
+  $('btn-room-copy').disabled = !c.address;
+  setHidden('btn-room-passwd', !(c.joined && c.creator));
+  setHidden('btn-room-delete', !(c.joined && c.creator));
+  const box = $('room-members');
+  box.replaceChildren();
+  for (const m of c.members) {
+    const row = document.createElement('div');
+    row.className = 'kv-row';
+    const main = document.createElement('span');
+    main.className = 'member-main';
+    const name = document.createElement('span');
+    name.textContent = memberLabel(m) + (m.address === c.address ? ' (you)' : '');
+    const addr = document.createElement('span');
+    addr.className = 'member-addr';
+    addr.textContent = m.address;
+    main.append(name, addr);
+    const side = document.createElement('span');
+    side.className = 'v-wrap';
+    const st = document.createElement('span');
+    st.className = 'member-state' + (m.online ? ' is-on' : '');
+    st.textContent = m.online ? 'online' : 'offline';
+    side.appendChild(st);
+    if (c.creator && c.joined && m.address !== c.address) {
+      const kick = document.createElement('button');
+      kick.type = 'button';
+      kick.className = 'btn secondary compact-btn';
+      kick.textContent = 'Remove';
+      kick.addEventListener('click', () => kickMember(m, c.name));
+      side.appendChild(kick);
+    }
+    row.append(main, side);
+    box.appendChild(row);
+  }
+}
+
+function renderLobby(st) {
+  const box = $('rooms-list');
+  box.replaceChildren();
+  setHidden('rooms-empty', st.list.length > 0);
+  setHidden('rooms-list', st.list.length === 0);
+  for (const r of st.list) {
+    const row = listRow(r);
+    const el = document.createElement('div');
+    el.className = 'room-row';
+    const main = document.createElement('span');
+    main.className = 'room-main';
+    const name = document.createElement('span');
+    name.className = 'room-name';
+    name.textContent = row.name;
+    const meta = document.createElement('span');
+    meta.className = 'room-meta';
+    if (row.lock) meta.insertAdjacentHTML('beforeend', ICON_LOCK);
+    meta.append(document.createTextNode(row.mine ? `${row.people}, you are in it` : row.people));
+    main.append(name, meta);
+    const join = document.createElement('button');
+    join.type = 'button';
+    join.className = 'btn secondary compact-btn';
+    join.textContent = 'Join';
+    join.addEventListener('click', () => joinRoom(r.name, r.password && !r.mine));
+    el.append(main, join);
+    box.appendChild(el);
+  }
+  setHidden('rooms-create-block', !st.userRooms);
+  $('room-new-hint').textContent = `At least ${st.minPassword} characters. Others join with it; the server stores only a hash.`;
+}
+
+async function afterRoomsAction(reply) {
+  roomsDrawn = '';
+  showRoomsProblem(reply && !reply.ok ? roomErrorText(reply) : '');
+  await pullRooms();
+  renderRooms();
+}
+
+async function joinRoom(name, needsPassword, typed = null) {
+  if (roomsBusy) return;
+  let password = typed ?? '';
+  if (needsPassword && typed == null) {
+    password = await askRoomPassword({ title: `Join "${name}"`, text: 'This room has a password.', ok: 'Join room' });
+    if (password == null) return;
+  }
+  roomsBusy = true;
+  try {
+    const reply = await roomsRequest({ op: 'join', name, password });
+    await afterRoomsAction(reply);
+    if (reply.ok) { $('room-join-pass').value = ''; }
+  } finally {
+    roomsBusy = false;
+  }
+}
+
+async function kickMember(m, room) {
+  if (!await confirmBox(`Remove ${memberLabel(m)}?`, `They are taken out of "${room}". They can join again with the password.`, 'Remove member')) return;
+  await afterRoomsAction(await roomsRequest({ op: 'kick', address: m.address }));
+}
+
+function setupRooms() {
+  $('btn-rooms-back').addEventListener('click', () => { stopRoomsPoll(); showScreen('settings'); });
+  $('btn-rooms-nick').addEventListener('click', () => askNick({ first: false }));
+  $('btn-room-copy').addEventListener('click', async () => {
+    const addr = roomsState?.current?.address;
+    if (!addr) return;
+    try { await navigator.clipboard.writeText(addr); showToast('Address copied', 'ok'); }
+    catch { showToast('Could not copy: ' + addr, 'error'); }
+  });
+  $('btn-room-join').addEventListener('click', () => {
+    const name = $('room-join-name').value.trim();
+    if (!name) { showRoomsProblem('Type the name of the room.'); return; }
+    joinRoom(name, false, $('room-join-pass').value);
+  });
+  $('btn-room-create').addEventListener('click', async () => {
+    if (roomsBusy) return;
+    const name = cleanRoomName($('room-new-name').value);
+    if (!name) { showRoomsProblem(roomErrorText({ ok: false, code: 'bad_name' })); return; }
+    const password = $('room-new-pass').value;
+    const min = roomsState?.minPassword || 8;
+    if ([...password].length < min) { showRoomsProblem(`The password must be at least ${min} characters.`); return; }
+    roomsBusy = true;
+    try {
+      const reply = await roomsRequest({ op: 'create', name, password, listed: $('room-new-listed').checked });
+      await afterRoomsAction(reply);
+      if (reply.ok) { $('room-new-pass').value = ''; $('room-new-name').value = ''; }
+    } finally {
+      roomsBusy = false;
+    }
+  });
+  $('btn-room-leave').addEventListener('click', async () => {
+    const c = roomsState?.current;
+    if (!c) return;
+    const text = c.creator ? 'You made this room. Someone else in it becomes its creator.' : 'You can join again later.';
+    if (!await confirmBox(`Leave "${c.name}"?`, text, 'Leave room', false)) return;
+    await afterRoomsAction(await roomsRequest({ op: 'leave' }));
+  });
+  $('btn-room-passwd').addEventListener('click', async () => {
+    const password = await askRoomPassword({ title: 'New password', text: `At least ${roomsState?.minPassword || 8} characters. The old one stops working; members stay in.`, ok: 'Change password' });
+    if (password == null) return;
+    const reply = await roomsRequest({ op: 'passwd', password });
+    await afterRoomsAction(reply);
+    if (reply.ok) showToast('Password changed', 'ok');
+  });
+  $('btn-room-delete').addEventListener('click', async () => {
+    const c = roomsState?.current;
+    if (!c || !await confirmBox(`Delete "${c.name}"?`, 'Everyone in it is taken out, and the room is gone.', 'Delete room')) return;
+    await afterRoomsAction(await roomsRequest({ op: 'delete' }));
+  });
+}
+
 
 // ── SERVER INFORMATION ────────────────────────────────────────────────
 // The core reports it inside the tunnel, never in the subscription document
@@ -2121,6 +2458,8 @@ function collectAndSaveSettings() {
     sendHwid:     inSendHwid.checked,
     viaTunnel:    inViaTunnel.checked,
     ttlDesync:    inTtlDesync ? inTtlDesync.checked : false,
+    // Not a field of this form: kept as it is.
+    roomNick:     loadClientSettings().roomNick,
   };
   // Cheap and local: safe to run on every debounced keystroke.
   saveClientSettings(s);
@@ -2255,6 +2594,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('profile-search').addEventListener('input', e => { profileQuery = e.target.value.trim().toLowerCase(); renderProfiles(); });
   $('btn-info-close').addEventListener('click', () => $('info-modal').classList.add('hidden'));
   $('btn-go-prober').addEventListener('click', () => showScreen('prober'));
+  setupRooms();
   $('btn-prober-back').addEventListener('click', () => showScreen('home'));
   $('btn-pr-matrix').addEventListener('click', runMatrix);
   $('btn-pr-ttl').addEventListener('click', runTtl);

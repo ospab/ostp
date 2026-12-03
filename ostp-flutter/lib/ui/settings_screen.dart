@@ -7,6 +7,8 @@ import 'device_id_dialog.dart';
 import 'more_settings_screen.dart';
 import 'qr_scanner_screen.dart';
 import 'server_info_sheet.dart';
+import 'rooms_screen.dart';
+import '../models/rooms.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import '../models/dns_notice.dart';
 import '../models/ostp_profile.dart';
@@ -378,6 +380,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             : null,
         unavailable: exp?.expired == true ? 'Unavailable: the key of this subscription expired' : null,
         actions: [
+          // Only while connected through this subscription, to a server whose
+          // info (said inside the tunnel) offers rooms.
+          if (roomsButtonVisible(connected: sessionSubscriptionId != null, sessionSubId: sessionSubscriptionId, subId: s.id, info: s.serverInfo))
+            _subAction(Icons.people_outline_rounded, 'Rooms', () => showRooms(context, widget.prefs)),
           _subAction(Icons.info_outline_rounded, 'Server information', () async {
             await showServerInfo(context, widget.prefs, s.id);
             _reloadProfilesAndSubs();
