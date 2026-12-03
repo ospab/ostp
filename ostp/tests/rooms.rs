@@ -154,7 +154,15 @@ impl Client {
             });
         }
         cmd_tx.send(BridgeCommand::ToggleTunnel).await.unwrap();
-        Client { proxy_ev: proxy_ev_tx, to_app: to_app_rx, logs, rooms: handle, _shutdown: shutdown_tx, _cmd: cmd_tx }
+        let client = Client { proxy_ev: proxy_ev_tx, to_app: to_app_rx, logs, rooms: handle, _shutdown: shutdown_tx, _cmd: cmd_tx };
+        // A program's request before the tunnel is up is dropped, as it would be.
+        for _ in 0..400 {
+            if client.log_text().contains("Connection established") {
+                return client;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("the tunnel did not come up; log:\n{}", client.log_text());
     }
 
     fn log_text(&self) -> String {
