@@ -43,6 +43,7 @@ The same pages exist in English (`en/`) and Russian (`ru/`). They are published 
 | Protocol v6: session layer / Протокол v6: слой сессии | [v6-session-design.md](en/design/v6-session-design.md) | [v6-session-design.md](ru/design/v6-session-design.md) |
 | Cloudflare WARP | [warp-design.md](en/design/warp-design.md) | [warp-design.md](ru/design/warp-design.md) |
 | Carriers (plan, not built) / Транспорты (план, не сделано) | [carriers-design.md](en/design/carriers-design.md) | [carriers-design.md](ru/design/carriers-design.md) |
+| Server modules (plan, not built) / Модули сервера (план, не сделано) | [modules-design.md](en/design/modules-design.md) | [modules-design.md](ru/design/modules-design.md) |
 
 ## Development / Разработка
 

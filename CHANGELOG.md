@@ -11,6 +11,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 ### Fixed
 - Thousands of "listening" UDP ports on the server (`ss -lun` showed 40000 to 60000) and a UDP socket held for each such flow. For every UDP flow of a client the server opened an unconnected socket at once and kept it until the client closed the flow (5 minutes), even for DNS that the server answers itself; with an outbound SOCKS5 proxy (WARP) it also opened a proxy association (a local socket plus a TCP connection) per flow. Such a socket accepts datagrams from any address on the internet and passed them into the client. Now nothing is opened for a flow; the first datagram that really has to leave makes a socket connected to its target (the kernel lists it as established and drops datagrams from other addresses), and it is closed after 60 s idle (15 s for port 53). A flow that sends to several targets keeps one socket per target (up to 16). The proxy association is made only by the first datagram the rules send to the proxy, its socket is connected to the relay, and it is closed after 60 s idle or with the flow. The client closes UDP flows to port 53 after 15 s idle instead of 300 s. No change on the wire. Tests: a datagram from another address is not forwarded, an association whose traffic goes direct makes no connection to the SOCKS5 proxy, DNS answered by the server opens no socket. Not yet checked on a real server.
 
+### Changed
+- Documentation: a design for server modules (plan, not built): a small core and first-party modules for rooms, the web panel, subscriptions, WARP and overnet, as separate processes that write rules the core applies, so none of them is on the path of every packet; installed only from a signed index on GitHub (`docs/en/design/modules-design.md`).
+
 ## [0.5.1-beta.1] - 2026-12-02
 
 ### Security
