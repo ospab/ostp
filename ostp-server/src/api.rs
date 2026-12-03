@@ -429,6 +429,10 @@ pub fn create_api_router(state: ApiState) -> Router {
         .route("/rooms/{name}/members", post(handle_rooms_member_add))
         .route("/rooms/{name}/members/{member}", axum::routing::delete(handle_rooms_member_remove))
         .route("/rooms/{name}/ports", put(handle_rooms_ports))
+        .route("/room-admin/user-rooms", post(handle_rooms_user_rooms))
+        .route("/room-admin/ban", post(handle_rooms_ban))
+        .route("/room-admin/ban/{user}", axum::routing::delete(handle_rooms_unban))
+        .route("/room-admin/user-room/{name}", axum::routing::delete(handle_rooms_delete_user_room))
         // Every body here is small except a pasted config.json; a larger one is a mistake or an attack.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
 
@@ -2554,9 +2558,16 @@ async fn handle_rooms_put(
 #[derive(Deserialize)]
 struct AddRoomRequest {
     name: String,
+    /// Empty: no filter, every protocol and port passes.
+    #[serde(default)]
     ports: Vec<String>,
     #[serde(default)]
     members: Vec<String>,
+    /// In clear; stored as a salted hash.
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    listed: bool,
 }
 
 async fn handle_rooms_add(
@@ -2572,7 +2583,12 @@ async fn handle_rooms_add(
             return api_error(&e);
         }
     }
-    match change_rooms(&state, |cfg| cfg.add_room(&req.name, req.ports, req.members)) {
+    let hash = match &req.password {
+        Some(p) if p.chars().count() < 8 => return api_error("a room password must be at least 8 characters"),
+        Some(p) => Some(crate::password::hash(p)),
+        None => None,
+    };
+    match change_rooms(&state, |cfg| cfg.add_room(&req.name, req.ports, req.members, hash, req.listed)) {
         Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
         Err(e) => api_error(&e),
     }
@@ -2647,6 +2663,86 @@ async fn handle_rooms_ports(
         Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
         Err(e) => api_error(&e),
     }
+}
+
+#[derive(Deserialize)]
+struct UserRoomsRequest {
+    enabled: bool,
+}
+
+/// Turns rooms made by users on or off. Off: the rooms of users go, after
+/// their members are told.
+async fn handle_rooms_user_rooms(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<UserRoomsRequest>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    match change_rooms(&state, |cfg| {
+        cfg.user_rooms = req.enabled;
+        Ok(())
+    }) {
+        Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
+        Err(e) => api_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct BanRequest {
+    user: String,
+}
+
+/// A user who may do nothing with rooms (by name or sub_id).
+async fn handle_rooms_ban(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<BanRequest>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    if let Err(e) = check_member(&state, &req.user) {
+        return api_error(&e);
+    }
+    match change_rooms(&state, |cfg| cfg.ban(&req.user)) {
+        Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
+        Err(e) => api_error(&e),
+    }
+}
+
+async fn handle_rooms_unban(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Path(user): Path<String>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    match change_rooms(&state, |cfg| cfg.unban(&user)) {
+        Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
+        Err(e) => api_error(&e),
+    }
+}
+
+/// The owner deletes a room made by a user; its members are told.
+async fn handle_rooms_delete_user_room(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    if let Err(e) = state.router.rooms.admin_delete(&name) {
+        return api_error(&e);
+    }
+    let cfg = match &state.config_path {
+        Some(path) => crate::config_io::parse_config(path).and_then(|v| crate::rooms::RoomsConfig::from_value(v.get("rooms"))).unwrap_or_default(),
+        None => crate::rooms::RoomsConfig::default(),
+    };
+    (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, Vec::new())))
 }
 
 #[derive(Serialize)]

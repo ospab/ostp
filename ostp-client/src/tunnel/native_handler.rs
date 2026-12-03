@@ -28,7 +28,8 @@ async fn run_stack_over_tun<R, W>(
     mut tun_read: R,
     mut tun_write: W,
     params: StackParams,
-) -> Result<()>
+    mut swap: Option<watch::Receiver<i32>>,
+) -> Result<Option<i32>>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -73,6 +74,11 @@ where
                     let Some(frame) = reasm.process(&buf[..n]) else {
                         continue; // fragment buffered; nothing to forward yet
                     };
+                    // A packet for the room that is joined goes to the server
+                    // whole, as it is; the netstack never sees it.
+                    if crate::rooms::divert(&frame) {
+                        continue;
+                    }
                     if let Err(e) = stack_sink.send(frame).await {
                         if e.kind() == std::io::ErrorKind::BrokenPipe {
                             break;
@@ -89,8 +95,18 @@ where
         }
     });
 
+    // Packets of the room that came from the server are written into the TUN too.
+    let (room_tx, mut room_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    crate::rooms::attach_tun_sink(room_tx);
     let mut stack_to_tun = tokio::spawn(async move {
-        while let Some(Ok(frame)) = stack_stream.next().await {
+        loop {
+            let frame = tokio::select! {
+                next = stack_stream.next() => match next {
+                    Some(Ok(frame)) => frame,
+                    _ => break,
+                },
+                Some(packet) = room_rx.recv() => packet,
+            };
             if let Err(e) = tun_write.write_all(&frame).await {
                 tracing::debug!("tun_write error: {e}");
             }
@@ -326,8 +342,22 @@ where
 
     tracing::info!("{active_msg}");
 
+    // Android: the room's address is set only when the VPN interface is
+    // established, so the app establishes it again and hands the new descriptor
+    // over; the stack then runs on it. The connection to the server stays up.
+    let mut new_fd: Option<i32> = None;
     tokio::select! {
         _ = shutdown.changed() => {}
+        fd = async {
+            match swap.as_mut() {
+                Some(rx) => {
+                    let _ = rx.changed().await;
+                    let fd = *rx.borrow();
+                    if fd >= 0 { fd } else { std::future::pending().await }
+                }
+                None => std::future::pending().await,
+            }
+        } => { new_fd = Some(fd); }
         _ = &mut runner_task => {}
         _ = &mut tun_to_stack => {}
         _ = &mut stack_to_tun => {}
@@ -338,6 +368,7 @@ where
     // Stop every task and wait for it: a dropped JoinHandle only detaches the task,
     // which would keep the TUN device and the userspace stack alive after the
     // tunnel is stopped, and a restart in the same process would meet the old ones.
+    crate::rooms::detach_tun_sink();
     runner_task.abort();
     tun_to_stack.abort();
     stack_to_tun.abort();
@@ -353,7 +384,7 @@ where
         reload_task
     );
 
-    Ok(())
+    Ok(new_fd)
 }
 
 /// Wraps the SOCKS side of a relayed flow and notes whether either direction
@@ -804,8 +835,10 @@ pub async fn run_native_tunnel(
             phys_if_for_bypass,
             linux_phys_name,
         },
+        None,
     )
-    .await;
+    .await
+    .map(|_| ());
 
     tracing::info!("Deactivating NATIVE TUN tunnel...");
 
@@ -938,16 +971,10 @@ impl tokio::io::AsyncWrite for FdIo {
     }
 }
 
+/// The TUN descriptor, as a reader and a writer of its own (dups of it).
 #[cfg(target_os = "android")]
-pub async fn run_native_tunnel_from_fd(
-    config: crate::config::ClientConfig,
-    shutdown: watch::Receiver<bool>,
-    exclusions_rx: watch::Receiver<crate::config::ExclusionConfig>,
-    fd: i32,
-) -> Result<()> {
+fn android_tun_io(fd: i32) -> Result<(FdIo, FdIo)> {
     use std::os::unix::io::FromRawFd;
-
-    tracing::info!("Initializing NATIVE TUN tunnel on Android (FD {})", fd);
 
     unsafe {
         let flags = libc::fcntl(fd, libc::F_GETFL);
@@ -955,12 +982,10 @@ pub async fn run_native_tunnel_from_fd(
             libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
-
     let read_fd = unsafe { libc::dup(fd) };
     if read_fd < 0 {
         return Err(anyhow!("Failed to dup tun fd for reading"));
     }
-
     let file = unsafe { std::fs::File::from_raw_fd(read_fd) };
     let tun_read = FdIo(tokio::io::unix::AsyncFd::new(file)?);
 
@@ -976,22 +1001,77 @@ pub async fn run_native_tunnel_from_fd(
     }
     let write_file = unsafe { std::fs::File::from_raw_fd(write_fd) };
     let tun_write = FdIo(tokio::io::unix::AsyncFd::new(write_file)?);
+    Ok((tun_read, tun_write))
+}
 
-    let result = run_stack_over_tun(
-        config,
-        shutdown,
-        exclusions_rx,
-        tun_read,
-        tun_write,
-        StackParams {
-            name: "Android",
-            active_msg: "NATIVE TUN (Android) tunnel active.",
-            phys_if_for_bypass: None,
-            linux_phys_name: None,
-        },
-    )
-    .await;
+/// Where a new TUN descriptor is handed to the running tunnel (`swap_tun_fd`).
+#[cfg(target_os = "android")]
+static TUN_SWAP: std::sync::Mutex<Option<watch::Sender<i32>>> = std::sync::Mutex::new(None);
 
+/// Android: the VPN interface was established again (with the room's address
+/// and route); the running tunnel moves to this descriptor. The connection to
+/// the server is not touched; connections of programs that were open are
+/// dropped (a short blip). False when no tunnel runs.
+#[cfg(target_os = "android")]
+pub fn swap_tun_fd(fd: i32) -> bool {
+    match TUN_SWAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(tx) => tx.send(fd).is_ok(),
+        None => false,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn swap_tun_fd(_fd: i32) -> bool {
+    false
+}
+
+#[cfg(target_os = "android")]
+pub async fn run_native_tunnel_from_fd(
+    config: crate::config::ClientConfig,
+    shutdown: watch::Receiver<bool>,
+    exclusions_rx: watch::Receiver<crate::config::ExclusionConfig>,
+    fd: i32,
+) -> Result<()> {
+    tracing::info!("Initializing NATIVE TUN tunnel on Android (FD {})", fd);
+
+    let (swap_tx, swap_rx) = watch::channel(-1i32);
+    *TUN_SWAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(swap_tx);
+
+    let mut fd = fd;
+    let result = loop {
+        let (tun_read, tun_write) = match android_tun_io(fd) {
+            Ok(io) => io,
+            Err(e) => break Err(e),
+        };
+        let mut rx = swap_rx.clone();
+        // What was handed over before this run is not a new descriptor.
+        let _ = rx.borrow_and_update();
+        match run_stack_over_tun(
+            config.clone(),
+            shutdown.clone(),
+            exclusions_rx.clone(),
+            tun_read,
+            tun_write,
+            StackParams {
+                name: "Android",
+                active_msg: "NATIVE TUN (Android) tunnel active.",
+                phys_if_for_bypass: None,
+                linux_phys_name: None,
+            },
+            Some(rx),
+        )
+        .await
+        {
+            Ok(Some(new_fd)) => {
+                tracing::info!("NATIVE TUN (Android): moving to the new interface (FD {new_fd})");
+                fd = new_fd;
+            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+
+    *TUN_SWAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
     tracing::info!("NATIVE TUN (Android) deactivated.");
     result
 }

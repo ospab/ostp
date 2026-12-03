@@ -8,7 +8,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 
 use crate::dispatcher::Dispatcher;
-use crate::rooms::{RoomLink, StreamAt, Verdict};
+use crate::rooms::{Gate, Proof, RoomError, RoomHub, RoomLink, StreamAt, Verdict};
 use crate::send_gate::{SendGate, StreamWindow};
 use crate::{FromTarget, RemoteState, SessionBackpressure, StreamOut, UiEvent};
 
@@ -344,9 +344,10 @@ pub async fn handle_message(
         RelayMessage::KeepAlive => {}
         RelayMessage::Features(bits) => {
             use ostp_core::relay::{FEATURE_FLOW_CONTROL, FEATURE_ROOMS, FEATURE_SERVER_INFO};
-            // The rooms bit is always answered, also by a server with no rooms:
-            // the join is then refused in words instead of left unanswered.
-            let both = bits & (FEATURE_FLOW_CONTROL | FEATURE_SERVER_INFO | FEATURE_ROOMS);
+            // The rooms bit is answered only by a server that has rooms (the
+            // owner's, or users'): a client learns that here, inside the tunnel.
+            let rooms = if router.rooms.is_enabled() { FEATURE_ROOMS } else { 0 };
+            let both = bits & (FEATURE_FLOW_CONTROL | FEATURE_SERVER_INFO | rooms);
             if both & FEATURE_FLOW_CONTROL != 0 {
                 dispatcher.set_flow_control(session_id);
             }
@@ -360,6 +361,9 @@ pub async fn handle_message(
             let Some(key) = dispatcher.key_info(session_id) else { return Ok(()) };
             let mut doc = crate::server_info::info_value(&router.info.operator(), &router.facts());
             doc["key"] = key;
+            if let Some(access_key) = dispatcher.session_key(session_id) {
+                doc["rooms"] = router.rooms.info_for(&access_key);
+            }
             let json = serde_json::to_vec(&doc).unwrap_or_default();
             let max = dispatcher.max_payload(session_id).unwrap_or(1200);
             for piece in ostp_core::relay::server_info_messages(&json, max) {
@@ -367,46 +371,34 @@ pub async fn handle_message(
             }
         }
         // Only a server sends these.
-        RelayMessage::ServerInfo { .. } | RelayMessage::RoomJoined { .. } | RelayMessage::RoomPeer { .. } => {}
-        RelayMessage::RoomJoin(name) => {
-            // A room stream is a stream of its own, never the control stream.
-            if stream_id == 0 || !open_v6_stream(session_id, stream_id, dispatcher, socket, ui_event_tx, tcp_map).await {
-                return Ok(());
-            }
+        RelayMessage::ServerInfo { .. } | RelayMessage::RoomEvent { .. } => {}
+        RelayMessage::RoomRequest(bytes) => {
             let Some(key) = dispatcher.session_key(session_id) else { return Ok(()) };
-            let at = StreamAt { shard: dispatcher.shard_index(), session_id, stream_id };
-            match router.rooms.join(&name, &key, at) {
-                Ok(token) => {
-                    // The greeting is queued for this shard's loop, which runs it
-                    // after this message: the stream is known by then.
-                    let (cancel_tx, _cancel_rx) = mpsc::channel::<()>(1);
-                    remotes.insert((session_id, stream_id), RemoteState {
-                        data_tx: None,
-                        halves: Default::default(),
-                        queued: Default::default(),
-                        udp_tx: None,
-                        cancel_tx,
-                        is_dns: false,
-                        window: None,
-                        room: Some(RoomLink::new(router.rooms.clone(), name.clone(), key, token)),
-                    });
-                    let _ = ui_event_tx.send(UiEvent::Log(format!("Room \"{name}\" joined on stream [{session_id}:{stream_id}]")));
-                }
-                Err(why) => {
-                    let _ = ui_event_tx.send(UiEvent::Log(format!("Room join refused on stream [{session_id}:{stream_id}]: {why}")));
-                    let _ = send_relay_to_stream(session_id, stream_id, RelayMessage::Error(why), dispatcher, socket, ui_event_tx, tcp_map).await;
-                    dispatcher.release_stream(session_id, stream_id);
+            let Ok(req) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(()) };
+            let id = req.get("id").and_then(|v| v.as_u64());
+            let op = req.get("op").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if op == "join" || op == "create" {
+                room_enter(&op, &req, id, &key, session_id, stream_id, dispatcher, socket, remotes, ui_event_tx, &router, tcp_map).await;
+            } else {
+                let result = room_manage(&router.rooms, &op, &key, &req).await;
+                let doc = room_reply(id, &op, result);
+                send_room_doc(session_id, stream_id, &doc, dispatcher, socket, ui_event_tx, tcp_map).await?;
+                // Leaving on the room stream ends that stream.
+                if op == "leave" && doc["ok"] != serde_json::Value::Bool(false) && remotes.get(&(session_id, stream_id)).is_some_and(|r| r.room.is_some()) {
+                    end_stream(session_id, stream_id, remotes, dispatcher);
                 }
             }
         }
-        RelayMessage::RoomData { peer, peer_port, port, data } => {
+        RelayMessage::RoomPacket(packet) => {
             let link = remotes.get(&(session_id, stream_id)).and_then(|r| r.room.as_ref());
             let Some(link) = link else {
-                let _ = ui_event_tx.send(UiEvent::Log(format!("Room data on [{session_id}:{stream_id}], which is no room stream, dropped")));
+                let _ = ui_event_tx.send(UiEvent::Log(format!("Room packet on [{session_id}:{stream_id}], which is no room stream, dropped")));
                 return Ok(());
             };
-            if let Verdict::Dropped(why) = router.rooms.reply_from_host(&link.room, &link.key, link.token, peer, peer_port, port, data) {
-                let _ = ui_event_tx.send(UiEvent::Log(format!("Room data [{session_id}:{stream_id}] to {peer}:{peer_port} dropped: {why}")));
+            if let Verdict::Dropped(why) = router.rooms.forward(link, &packet) {
+                if router.debug {
+                    let _ = ui_event_tx.send(UiEvent::Log(format!("Room packet [{session_id}:{stream_id}] dropped: {why}")));
+                }
             }
         }
         RelayMessage::Window(bytes) => {
@@ -490,29 +482,13 @@ pub async fn handle_message(
         }
         RelayMessage::UdpData(target, data) => {
             if let Some(remote) = remotes.get_mut(&(session_id, stream_id)) {
-                // A target inside the room network is a member, or nothing: it
-                // is delivered to the member or dropped here, and never reaches
-                // the code below that sends to the internet.
+                // The room network exists between members only (as IP packets on
+                // their room streams): a datagram aimed at it is dropped here,
+                // and `TargetPolicy` closes every other way out.
                 if router.rooms.is_enabled() {
                     let dst = target.parse::<std::net::SocketAddrV4>().ok().filter(|d| router.rooms.in_network(*d.ip()));
-                    if let Some(dst) = dst {
-                        // Whatever happens next, it stays here.
-                        let verdict = match dispatcher.session_key(session_id) {
-                            Some(key) => {
-                                let from = StreamAt { shard: dispatcher.shard_index(), session_id, stream_id };
-                                router.rooms.deliver_udp(&key, from, *dst.ip(), dst.port(), &data)
-                            }
-                            None => Verdict::Dropped("the session is gone"),
-                        };
-                        match verdict {
-                            Verdict::Delivered => {}
-                            Verdict::Dropped(why) => {
-                                let _ = ui_event_tx.send(UiEvent::Log(format!("Room datagram [{session_id}:{stream_id}] to {dst} dropped: {why}")));
-                            }
-                            Verdict::NotRoom => {
-                                let _ = ui_event_tx.send(UiEvent::Log(format!("Room datagram [{session_id}:{stream_id}] to {dst} dropped: the rooms changed")));
-                            }
-                        }
+                    if dst.is_some() {
+                        let _ = ui_event_tx.send(UiEvent::Log(format!("UDP datagram [{session_id}:{stream_id}] to the room network dropped: use a room")));
                         return Ok(());
                     }
                 }
@@ -611,6 +587,144 @@ pub(crate) fn answered_locally(
     false
 }
 
+/// The answer to a room request, as JSON: the document the hub made (a list),
+/// or a plain result, or the refusal with its code and words.
+fn room_reply(id: Option<u64>, op: &str, result: Result<serde_json::Value, RoomError>) -> serde_json::Value {
+    match result {
+        Ok(mut doc) => {
+            if doc.get("ev").is_none() {
+                doc = serde_json::json!({ "ev": "result", "ok": true });
+            }
+            doc["id"] = serde_json::json!(id);
+            doc["op"] = serde_json::json!(op);
+            doc
+        }
+        Err(e) => serde_json::json!({ "ev": "result", "id": id, "op": op, "ok": false, "code": e.code, "message": e.message }),
+    }
+}
+
+/// Sends a JSON document on a stream, in pieces that fit a datagram.
+async fn send_room_doc(
+    session_id: u32,
+    stream_id: u32,
+    doc: &serde_json::Value,
+    dispatcher: &mut Dispatcher,
+    socket: &crate::transport::udp::UdpSockets,
+    ui_event_tx: &mpsc::UnboundedSender<UiEvent>,
+    tcp_map: &std::sync::Arc<tokio::sync::RwLock<HashMap<std::net::SocketAddr, tokio::sync::mpsc::Sender<Bytes>>>>,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(doc).unwrap_or_default();
+    let max = dispatcher.max_payload(session_id).unwrap_or(1200);
+    for piece in ostp_core::relay::room_event_messages(&bytes, max) {
+        send_relay_to_stream(session_id, stream_id, piece, dispatcher, socket, ui_event_tx, tcp_map).await?;
+    }
+    Ok(())
+}
+
+/// The requests that need no stream of their own: list, leave, and what the
+/// creator of a room may do.
+async fn room_manage(hub: &Arc<RoomHub>, op: &str, key: &str, req: &serde_json::Value) -> Result<serde_json::Value, RoomError> {
+    let text = |k: &str| req.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let none = || serde_json::json!({});
+    match op {
+        "list" => hub.list(key),
+        "leave" => hub.leave(key, &text("name")).map(|_| none()),
+        "kick" => hub.kick(key, &text("name"), &text("addr")).map(|_| none()),
+        "delete" => hub.delete(key, &text("name")).map(|_| none()),
+        "passwd" => {
+            let (name, password) = (text("name"), text("password"));
+            hub.check_passwd(key, &name, &password)?;
+            let iterations = hub.password_iterations();
+            let hash = tokio::task::spawn_blocking(move || crate::password::hash_with(&password, iterations))
+                .await
+                .map_err(|_| RoomError { code: "internal", message: "the password could not be hashed".into() })?;
+            hub.set_password(key, &name, hash).map(|_| none())
+        }
+        _ => Err(RoomError { code: "bad_request", message: "unknown room request".into() }),
+    }
+}
+
+/// `join` or `create`: the first message of a room stream. On success the
+/// stream is the member's room stream until it ends.
+#[allow(clippy::too_many_arguments)]
+async fn room_enter(
+    op: &str,
+    req: &serde_json::Value,
+    id: Option<u64>,
+    key: &str,
+    session_id: u32,
+    stream_id: u32,
+    dispatcher: &mut Dispatcher,
+    socket: &crate::transport::udp::UdpSockets,
+    remotes: &mut HashMap<(u32, u32), RemoteState>,
+    ui_event_tx: &mpsc::UnboundedSender<UiEvent>,
+    router: &Arc<crate::router::Router>,
+    tcp_map: &std::sync::Arc<tokio::sync::RwLock<HashMap<std::net::SocketAddr, tokio::sync::mpsc::Sender<Bytes>>>>,
+) {
+    let text = |k: &str| req.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let (name, nick, password) = (text("name"), text("nick"), text("password"));
+    // A room stream is a stream of its own, never the control stream, and
+    // packets ride on v6 datagrams.
+    if stream_id == 0 || !dispatcher.is_v6(session_id) {
+        let e = RoomError { code: "needs_v6", message: "rooms need protocol v6: connect with a link that has the server's key".into() };
+        let _ = send_room_doc(session_id, stream_id, &room_reply(id, op, Err(e)), dispatcher, socket, ui_event_tx, tcp_map).await;
+        return;
+    }
+    if !open_v6_stream(session_id, stream_id, dispatcher, socket, ui_event_tx, tcp_map).await {
+        return;
+    }
+    let hub = &router.rooms;
+    let at = StreamAt { shard: dispatcher.shard_index(), session_id, stream_id };
+    let result: Result<u64, RoomError> = async {
+        if op == "join" {
+            match hub.gate(key, &name, &nick)? {
+                Gate::Open => hub.enter(key, &name, Proof::None, &nick, at, id),
+                Gate::Password { hash, listed } => {
+                    let (pw, h) = (password, hash.clone());
+                    let ok = tokio::task::spawn_blocking(move || crate::password::verify(&pw, &h)).await.unwrap_or(false);
+                    if ok {
+                        hub.enter(key, &name, Proof::Hash(hash), &nick, at, id)
+                    } else {
+                        Err(hub.wrong_password(key, &name, listed))
+                    }
+                }
+            }
+        } else {
+            hub.check_create(key, &name, &password, &nick)?;
+            let iterations = hub.password_iterations();
+            let hash = tokio::task::spawn_blocking(move || crate::password::hash_with(&password, iterations))
+                .await
+                .map_err(|_| RoomError { code: "internal", message: "the password could not be hashed".into() })?;
+            let listed = req.get("listed").and_then(|v| v.as_bool()).unwrap_or(false);
+            hub.create(key, &name, hash, listed, &nick, at, id)
+        }
+    }
+    .await;
+    match result {
+        Ok(token) => {
+            // The greeting is queued for this shard's loop, which runs it
+            // after this message: the stream is known by then.
+            let (cancel_tx, _cancel_rx) = mpsc::channel::<()>(1);
+            remotes.insert((session_id, stream_id), RemoteState {
+                data_tx: None,
+                halves: Default::default(),
+                queued: Default::default(),
+                udp_tx: None,
+                cancel_tx,
+                is_dns: false,
+                window: None,
+                room: Some(RoomLink::new(router.rooms.clone(), &name, key, token)),
+            });
+            let _ = ui_event_tx.send(UiEvent::Log(format!("Room {} entered on stream [{session_id}:{stream_id}]", crate::rooms::shown(&name))));
+        }
+        Err(e) => {
+            let _ = ui_event_tx.send(UiEvent::Log(format!("Room request refused on stream [{session_id}:{stream_id}]: {}", e.code)));
+            let _ = send_room_doc(session_id, stream_id, &room_reply(id, op, Err(e)), dispatcher, socket, ui_event_tx, tcp_map).await;
+            dispatcher.release_stream(session_id, stream_id);
+        }
+    }
+}
+
 /// v6: the client opens `stream_id`. Returns false (after telling the client)
 /// when it is refused: a reused or misnumbered id, or 1024 streams open.
 /// A v5 session has no such rules and always gets true.
@@ -673,10 +787,10 @@ async fn send_one(
 ) -> Result<()> {
     // UDP of a v6 session goes as an unsequenced datagram that is never
     // resent; everything else is stream data.
-    let datagram = matches!(msg, RelayMessage::UdpData(..) | RelayMessage::RoomData { .. }) && dispatcher.is_v6(session_id);
+    let datagram = matches!(msg, RelayMessage::UdpData(..) | RelayMessage::RoomPacket(..)) && dispatcher.is_v6(session_id);
     // Data (TCP or UDP) may be dropped from a full TCP/TLS queue; the stream
     // and session control messages wait for room.
-    let urgency = if matches!(msg, RelayMessage::Data(_) | RelayMessage::UdpData(..) | RelayMessage::RoomData { .. }) {
+    let urgency = if matches!(msg, RelayMessage::Data(_) | RelayMessage::UdpData(..) | RelayMessage::RoomPacket(..)) {
         crate::Urgency::Data
     } else {
         crate::Urgency::Control

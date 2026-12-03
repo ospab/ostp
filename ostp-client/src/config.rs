@@ -36,6 +36,10 @@ pub struct ClientConfig {
     /// never joins a room by itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rooms: Vec<String>,
+    /// The display name other members of a room see (1 to 24 letters, digits,
+    /// spaces, - and _). Chosen by the user, never taken from anywhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_nick: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gui: Option<serde_json::Value>,
 }
@@ -298,6 +302,7 @@ impl Default for ClientConfig {
             kill_switch: false,
             send_hwid: false,
             rooms: Vec::new(),
+            room_nick: None,
             gui: None,
         }
     }
@@ -388,6 +393,7 @@ impl ClientFileConfig {
             kill_switch: tun.and_then(|t| t.kill_switch).unwrap_or(false),
             send_hwid: self.send_hwid.unwrap_or(false),
             rooms: self.rooms.clone().unwrap_or_default(),
+            room_nick: self.room_nick.clone().map(|n| n.trim().to_string()).filter(|n| !n.is_empty()),
             gui: self.gui.clone(),
         }
     }
@@ -864,6 +870,9 @@ pub struct ClientFileConfig {
     /// Rooms to join once connected, by name: `["factorio"]`. Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rooms: Option<Vec<String>>,
+    /// The display name in rooms (see `ClientConfig::room_nick`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_nick: Option<String>,
     pub gui: Option<serde_json::Value>,
 }
 

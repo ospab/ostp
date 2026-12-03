@@ -1003,3 +1003,20 @@ textarea.field-input { resize: vertical; min-height: 38px; line-height: 1.4; pad
 }
 .md .md-link { color: var(--c-txt-1); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 .md .md-link:hover { color: var(--c-accent); }
+
+/* ── Rooms ─────────────────────────────────────────────────────────── */
+.kv-row .v-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.kv-row .v-wrap .v { min-width: 0; }
+.kv-row .v-wrap .compact-btn { flex-shrink: 0; }
+.room-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-top: 1px solid rgba(var(--c-fg-rgb),0.04); font-size: 0.8rem; }
+.room-row:first-child { border-top: none; }
+.room-row .room-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.room-row .room-name { color: var(--c-txt-1); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-row .room-meta { color: var(--c-txt-2); font-size: 0.7rem; display: flex; align-items: center; gap: 6px; }
+.room-row .btn { flex-shrink: 0; }
+.member-state { font-size: 0.7rem; color: var(--c-txt-2); }
+.member-state.is-on { color: var(--c-green); }
+.member-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.member-addr { font-family: var(--font-mono); font-size: 0.68rem; color: var(--c-txt-2); }
+.rooms-note { margin: 8px 2px 12px; }
+.sub-rooms svg { display: block; }

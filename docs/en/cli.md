@@ -80,15 +80,16 @@ ostp links
 ostp links qr --all
 ```
 
-### `ostp connect <url> [--room NAME]…`
+### `ostp connect <url> [--room NAME --nick NAME]`
 
-Build a client config from one `ostp://` share link, save it to `--config` (asks where when interactive: `prompt_client_options` asks TUN and mux questions on a terminal; non-terminal doesn't), ask nothing else. Validates `pk`. Prints saved path. Nothing about a server changes. Then run `ostp`. (`ostp connect` is `Connect { url, rooms }`.)
+Build a client config from one `ostp://` share link, save it to `--config` (asks where when interactive: `prompt_client_options` asks TUN and mux questions on a terminal; non-terminal doesn't), ask nothing else. Validates `pk`. Prints saved path. Nothing about a server changes. Then run `ostp`. (`ostp connect` is `Connect { url, rooms, nick }`.)
 
-`--room NAME` (repeatable) joins that room of the server once connected: a private UDP network with the room's other members (see [client.md](client.md#rooms)). Without it no room is joined. The join, the member list and the addresses are printed as `[ostp] Room "NAME": ...` lines.
+`--room NAME` joins that room of the server once connected: a private network with the room's other members (see [client.md](client.md#rooms)). It needs TUN mode (the question `prompt_client_options` asks) and `--nick NAME`, the display name the others see (1 to 24 letters, digits, spaces, `-`, `_`); a join without a name is refused. A room with a password: put the password in the `OSTP_ROOM_PASSWORD` environment variable (not on the command line). Without `--room` no room is joined. The join, the member list and the addresses are printed as `[ostp] Room ...` lines. The client has no local control channel, so listing and making rooms is for the apps; a running `ostp` joins what these flags name.
 
 ```bash
 ostp connect 'ostp://KEY@vpn.example.com:443?type=uot&tls=1&path=/secret&pk=…'
-ostp connect 'ostp://KEY@vpn.example.com:443?pk=…' --room factorio
+ostp connect 'ostp://KEY@vpn.example.com:443?pk=…' --room factorio --nick Alice
+OSTP_ROOM_PASSWORD='the room password' ostp connect 'ostp://KEY@vpn.example.com:443?pk=…' --room "Game Night" --nick Alice
 ```
 
 ### `ostp import <url>`
@@ -364,27 +365,47 @@ Runs overnet's installer (gateway role). Unix only. Nothing in OSTP config. Then
 
 ### `ostp rooms` …
 
-Server only. The `rooms` section: private UDP networks between chosen users (see [server.md](server.md#rooms-a-private-udp-network-between-users)). No restart: every change is validated, written under the config lock with a backup, and the running server applies it itself within 5 seconds. A member is the `name` or `sub_id` of exactly one user of `access_keys`. Nothing exists until a room is added.
+Server only. The `rooms` section and the rooms users made (see [server.md](server.md#rooms-a-private-network-between-users)). No restart: every change is validated, written under the config lock with a backup, and the running server applies it itself within 5 seconds. A member is the `name` or `sub_id` of exactly one user of `access_keys`. Nothing exists until a room is added or `ostp rooms users on`.
 
 #### `ostp rooms [list]`
 
-The rooms, their ports and which address each member gets (the addresses are computed from the config, so this also works with the server stopped). Warns about members that name no user.
+Every room: the owner's (ports or "all ports", password, listed or hidden, members with their addresses, computed from the config, so this works with the server stopped), the rooms users made, hidden ones included (name, members, listed, idle hours, read from `rooms.json`), whether users may make rooms, and who is banned. Warns about members that name no user.
 
-#### `ostp rooms add NAME --port udp/34197 [--port …] [--member USER …]`
+#### `ostp rooms add NAME [--port udp/34197 …] [--member USER …] [--password] [--listed]`
 
-Creates a room. At least one `--port` (`udp/N`; TCP is refused), any number of `--member`.
+Creates a room of the owner. Without `--port` everything passes (all protocols and ports, ICMP included); `--port` takes `udp/N`, `tcp/N`, `icmp` and may repeat. `--password` asks for a password (not echoed; at least 8 characters) that lets any client with a valid key in, next to the `--member`s; only its salted hash is written. `--listed` shows the room in every user's list.
 
 #### `ostp rooms remove NAME`
 
-Deletes a room; its members who are in it are told and leave.
+Deletes a room of the owner; its members who are in it are told and leave.
+
+#### `ostp rooms delete NAME`
+
+Deletes a room a user made; its members are told. A running server does it within seconds (the request is left in `rooms-requests.jsonl` next to the config).
 
 #### `ostp rooms member add ROOM USER` / `ostp rooms member remove ROOM USER`
 
-Lets a user join a room / takes it out (a member who is in the room is told and leaves).
+Lets a user join a room without a password / takes it out (a member who is in the room is told and leaves).
 
-#### `ostp rooms ports ROOM PORT…`
+#### `ostp rooms ports ROOM [PORT…]`
 
-Replaces the room's ports.
+Replaces the room's port filter; no ports: everything passes.
+
+#### `ostp rooms password ROOM [--remove]`
+
+Sets the password of a room of the owner (asked, not echoed), or removes it.
+
+#### `ostp rooms listed ROOM on|off`
+
+Shows the room in every user's list, or not.
+
+#### `ostp rooms users on|off`
+
+Lets users make rooms (and join them with a password), or stops it. Off: the rooms users made are removed, after their members are told.
+
+#### `ostp rooms ban USER` / `ostp rooms unban USER`
+
+`rooms.banned`: the user can do nothing with rooms (no list, no join, no make), the apps do not show it the Rooms button, and if it is in a room it is taken out on the next reload and the others see it leave. `list` shows the bans.
 
 #### `ostp rooms subnet A.B.C.D/P`
 

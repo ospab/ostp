@@ -85,23 +85,25 @@ After each connection, if the server says it supports it, the client asks for th
 
 ## Rooms
 
-A room is a private UDP network between chosen users of one server: a game that one of them hosts on their own computer, and friends who join. The server owner creates the room and lists who may join ([server.md](server.md#rooms-a-private-udp-network-between-users)). The client joins only when you ask: `"rooms": ["factorio"]` in the config, or `ostp connect LINK --room factorio` (repeat for more). Without it nothing about rooms is announced or sent.
+A room is a private network between members who joined it on one server: a game one of them hosts on their own computer and friends who join, a LAN party. The server owner lists who may join, or lets users make rooms with a password ([server.md](server.md#rooms-a-private-network-between-users)). Whole IP packets go between members, so games, `ping`, `ssh` and the rest work as on a LAN.
 
-Once connected, the client asks to join each room and prints what the server answers, for example:
+**Rooms need TUN mode.** In proxy mode a join is refused locally with a message (a SOCKS5 proxy cannot carry whole packets). Rooms also need a connection with the server key (`pk=` in the link, protocol v6).
+
+**In the apps** (desktop and Android): connected to a server whose info (received inside the tunnel) says rooms are available, the subscription's card shows a button with a people icon; there is none otherwise. It opens the Rooms page. The first time, the page asks for a **display name** (1 to 24 letters, digits, spaces, `-`, `_`) before it shows anything: the others see this name, never your key or user name; it is saved in the client config (`room_nick`) and can be changed from the page (it applies the next time you join). The page lists the rooms (the listed ones and yours, with a lock for a password and the member count), joins with a password, joins a hidden room by its name, makes a room (name, password, listed or hidden) if the server allows it, and shows the room you are in: your room address with a copy button, the members with their online state, Leave, and for the creator Change password, Remove (a member) and Delete room. Errors come in words: wrong password, too many tries, not in TUN mode, the server has no rooms, rooms disabled for your key.
+
+**On Android** the VPN interface gets the room address only when it is established, so joining a room establishes it again with the extra address and route, and the running tunnel moves to it. The connection to the server stays up; connections of programs that were open at that moment are dropped (a short blip, once per join and once per leave).
+
+**CLI.** `ostp connect LINK --room NAME --nick YOURNAME` (TUN mode; a password in `OSTP_ROOM_PASSWORD`). Once connected, the client joins and prints what the server answers, for example:
 
 ```
-[ostp] Room "factorio": asking to join
-[ostp] Room "factorio": joined as 10.88.7.2 in 10.88.0.0/16; ports udp/34197
-[ostp] Room "factorio": alice (10.88.41.7) is here
+[ostp] Room "factorio": joined as 10.88.7.2
 ```
 
-or the refusal in the server's words (`no room "factorio" for this key`, `this server has no rooms`, `this server does not support rooms`). Members coming and going are printed as they happen. The state is also in `ostp_client::rooms::status()` (name, joined, own address, network, ports, members with addresses and whether they are here, the error) for an app to show; the apps do not show it yet.
+or the refusal in the server's words. The client has no local control channel, so listing and making rooms is for the apps.
 
-**Hosting.** Start the game as usual on this computer and tell the others your room address (the line `joined as ...`). Datagrams the others send arrive at `127.0.0.1:<port>`, from one local socket per remote flow, and the game's answers go back. Only the ports the room lists are served; a game that listens only on a LAN address is not reachable (it must listen on `127.0.0.1` as well, which most do).
+**What the client does.** While a room is joined the TUN interface carries your room address (Windows: `netsh interface ipv4 add address`, Linux: `ip addr add`, macOS: `ifconfig alias`) and the room network has a route into the tunnel, more specific than the default one; the exclusions never take it out of the tunnel. Packets for the room network are taken out of the TUN before the userspace network stack sees them and sent whole to the server; packets that come back are written into the TUN. Everything else stays on streams as before. Address and route go when you leave, or the connection ends. A LAN that uses the same addresses as the room network is taken over by the room while joined: the owner can change the server's `subnet`.
 
-**Joining.** Connect in the game to the host's room address and the game's port. In TUN mode the room network is routed into the tunnel while the room is joined and removed with it, and the exclusions never take it out of the tunnel (even an excluded `10.0.0.0/8`); a program in proxy mode must send its UDP through the SOCKS5 proxy. The room network gets a route of its own, more specific than the default one, so a LAN that uses the same addresses as the room network is taken over by the room while joined; change the server's `subnet` then.
-
-The client reconnects to the rooms on its own after a lost path, on the same carrier (it was asked to join them; it never switches carrier). A room that cannot be joined does not stop the tunnel. Not covered: TCP between members, broadcast and LAN discovery (joiners connect by the host's address).
+The client rejoins the room by itself after a lost path, on the same carrier (you asked for it; it never switches carrier); as a member it needs no password again. A room that cannot be joined does not stop the tunnel. From code: `ostp_client::rooms::status()` (the state as JSON-able data), `request()` / `call()` (list, join, create, leave, passwd, kick, delete), `set_nick()`.
 
 ## Updates
 

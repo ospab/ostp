@@ -51,6 +51,14 @@ mod tests {
     use super::network_of;
 
     #[test]
+    fn netmask_of_a_prefix() {
+        assert_eq!(super::netmask(16).to_string(), "255.255.0.0");
+        assert_eq!(super::netmask(24).to_string(), "255.255.255.0");
+        assert_eq!(super::netmask(0).to_string(), "0.0.0.0");
+        assert_eq!(super::netmask(40).to_string(), "255.255.255.255");
+    }
+
+    #[test]
     fn network_clears_host_bits() {
         let (n, p) = network_of("10.20.30.40".parse().unwrap(), 16);
         assert_eq!((n.to_string(), p), ("10.20.0.0".to_string(), 16));
@@ -144,6 +152,44 @@ pub fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
     macos::unroute_through_tunnel(net, prefix);
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
     let _ = (net, prefix);
+}
+
+/// Gives the TUN interface the address `addr/prefix` (a member's address in a
+/// room network): the program's packets to the room then leave with that
+/// source, which the server requires. False when it was not added: no tunnel
+/// up, an unsupported system (Android sets addresses only when the interface
+/// is established), or the system refused. Blocking: it runs the system's
+/// network tool.
+pub fn add_address(addr: std::net::Ipv4Addr, prefix: u8) -> bool {
+    #[cfg(target_os = "windows")]
+    return windows::add_address(addr, prefix);
+    #[cfg(target_os = "linux")]
+    return linux::add_address(addr, prefix);
+    #[cfg(target_os = "macos")]
+    return macos::add_address(addr, prefix);
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (addr, prefix);
+        false
+    }
+}
+
+/// Takes back what `add_address` added.
+pub fn remove_address(addr: std::net::Ipv4Addr, prefix: u8) {
+    #[cfg(target_os = "windows")]
+    windows::remove_address(addr, prefix);
+    #[cfg(target_os = "linux")]
+    linux::remove_address(addr, prefix);
+    #[cfg(target_os = "macos")]
+    macos::remove_address(addr, prefix);
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let _ = (addr, prefix);
+}
+
+/// The netmask of a prefix length, dotted.
+pub fn netmask(prefix: u8) -> std::net::Ipv4Addr {
+    let p = u32::from(prefix.min(32));
+    std::net::Ipv4Addr::from(if p == 0 { 0 } else { u32::MAX << (32 - p) })
 }
 
 impl OstpTunInterface {

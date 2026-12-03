@@ -1,46 +1,47 @@
-//! Rooms: a private UDP network between chosen users of one server.
+//! Rooms: a private IPv4 network between chosen users of one server.
 //!
 //! Two friends who play a game that has no server of its own (one hosts it on
 //! their computer, the other joins) used to need a virtual LAN program. A
-//! room is that, built from what OSTP already has: both are connected to this
-//! server, the server gives each member an address in the room network
-//! (`10.88.0.0/16` by default), and a datagram a joiner sends to the host's
-//! room address is passed on, inside the tunnels, to the host.
+//! room is that, built from what OSTP already has: every member is connected
+//! to this server, the server gives each member an address in the room
+//! network (`10.88.0.0/16` by default), and an IP packet a member sends to
+//! another member's room address is passed on, inside the tunnels, to that
+//! member. Whole packets: TCP, UDP, ICMP, whatever the programs speak.
 //!
-//! Nothing here is on by itself: a room exists only because the owner wrote
-//! it into the `rooms` section, a member's client joins only when its user
-//! asks, and nothing opens a port: everything rides on the sessions that are
-//! already there.
+//! Nothing is on by itself. A room exists because the owner wrote it into the
+//! `rooms` section, or (only if the owner set `rooms.user_rooms`) because a
+//! user made one. A member's client joins only when its user asks, and
+//! nothing opens a port: everything rides on the sessions already there.
 //!
-//! How a datagram travels (UDP only):
+//! How a packet travels:
 //!
-//! * The joiner's program sends to `<host room address>:<port>`; the client
-//!   puts that in the tunnel as the `UdpData` it always sends. The server sees
-//!   a target inside the room network and never lets it go to the internet
-//!   (`deliver_udp` answers for every address of the network, member or not).
-//!   It checks that the sender and the target are members of one room, that
-//!   both have joined, and that the port is listed; then it hands the datagram
-//!   to the host as `RoomData`, from the sender's room address and a flow
-//!   number (`UdpData` carries no source port; each UDP association of the
-//!   joiner is one flow).
-//! * The host's client sends it to `127.0.0.1:<port>` from a socket of its own
-//!   for that peer; what the game answers goes back as `RoomData` on the
-//!   host's room stream; `reply_from_host` turns it into the `UdpData` the
-//!   joiner's association expects, from `<host room address>:<port>`.
+//! * The sender's client takes it from its TUN (its destination is in the room
+//!   network) and sends it as a `RoomPacket` datagram on its room stream.
+//! * The server accepts it only if the sender has joined, the source address
+//!   is exactly the sender's room address, the destination is a member of the
+//!   same room that has joined, it is IPv4 unicast (broadcast and multicast
+//!   are dropped), it fits the MTU and passes the room's port filter. Anything
+//!   else is dropped. The room network never leaves the server for the
+//!   internet (`TargetPolicy`).
+//! * The packet is handed to the destination's shard through its control
+//!   queue (two members may be served by different shards) and sent on the
+//!   destination's room stream; its client writes it into its TUN.
 //!
-//! The shards (see `shards`) each own some of the sessions, so two members of
-//! a room can be served by different packet loops. The hub (this file) is
-//! what they share; it holds no stream, only where each member's stream is,
-//! and a delivery to another shard goes through that shard's control queue.
+//! The hub (this file) holds no stream, only where each member's room stream
+//! is. Memberships of rooms made by users live in a state file next to the
+//! config (`rooms.json`, password hashes only, never a password).
 
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use ostp_core::relay::{RelayMessage, ROOM_MAX_PORTS, ROOM_NAME_MAX};
+use ostp_core::relay::RelayMessage;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::api::UserMeta;
@@ -48,18 +49,92 @@ use crate::shards::Control;
 
 /// The room network unless the owner picks another.
 pub const DEFAULT_SUBNET: &str = "10.88.0.0/16";
+/// The largest IP packet between members, bytes.
+pub const ROOM_MTU: usize = 1400;
+/// The longest room name and display name, in characters.
+pub const NAME_MAX: usize = 32;
+pub const NICK_MAX: usize = 24;
 
-/// Deliveries waiting in one member's shard queue; past this a datagram is
-/// dropped, as UDP may, instead of piling up behind a slow shard.
+/// Deliveries waiting in one member's shard queue; past this a packet is
+/// dropped, as a datagram may, instead of piling up behind a slow shard.
 const MAX_PENDING: usize = 512;
-/// One joiner's flows (UDP associations toward the hosts) at once.
-const MAX_FLOWS: usize = 256;
-/// A flow that carried nothing for this long may be taken over.
-const FLOW_IDLE: Duration = Duration::from_secs(120);
-/// Flow numbers, the "source ports" a host sees.
-const FLOW_PORTS: std::ops::RangeInclusive<u16> = 20000..=65535;
+/// Pieces of a JSON document sent on a room stream fit this many bytes.
+const EVENT_PIECE: usize = 1000;
+/// The state file's name, next to the config.
+pub const STATE_FILE: &str = "rooms.json";
+/// The file the CLI leaves admin requests in for a running server.
+pub const REQUESTS_FILE: &str = "rooms-requests.jsonl";
 
 // ── Configuration ────────────────────────────────────────────────────────────
+
+/// Limits of rooms made by users (and of any room's traffic). Every field has
+/// a default; `rooms.limits` overrides some.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RoomLimits {
+    /// Shortest password of a room made by a user, characters.
+    pub min_password: usize,
+    /// Rooms one key may have created at once.
+    pub max_rooms_per_key: usize,
+    /// Members of one room.
+    pub max_members: usize,
+    /// Rooms made by users on the server.
+    pub max_rooms: usize,
+    /// Failed joins (and creations) per minute, per key and per room name,
+    /// before a lockout starts. The lockout doubles with every repeat.
+    pub join_attempts_per_minute: u32,
+    /// The first lockout, seconds (at most an hour however often it doubles).
+    pub lockout_seconds: u64,
+    /// A room of a user with nobody connected for this long is deleted, hours.
+    pub idle_ttl_hours: u64,
+    /// One member's room traffic: packets and bytes per second.
+    pub packets_per_second: u32,
+    pub bytes_per_second: u64,
+    /// PBKDF2 iterations for new room passwords (see `password`).
+    pub password_iterations: u32,
+}
+
+impl Default for RoomLimits {
+    fn default() -> Self {
+        Self {
+            min_password: 8,
+            max_rooms_per_key: 3,
+            max_members: 16,
+            max_rooms: 100,
+            join_attempts_per_minute: 5,
+            lockout_seconds: 60,
+            idle_ttl_hours: 24,
+            packets_per_second: 2000,
+            bytes_per_second: 4 << 20,
+            password_iterations: 300_000,
+        }
+    }
+}
+
+impl RoomLimits {
+    fn validate(&self) -> Result<(), String> {
+        let bad = |what: &str| Err(format!("rooms.limits: {what}"));
+        if !(4..=128).contains(&self.min_password) {
+            return bad("min_password must be from 4 to 128");
+        }
+        if self.max_members < 2 || self.max_members > 1024 {
+            return bad("max_members must be from 2 to 1024");
+        }
+        if self.max_rooms_per_key == 0 || self.max_rooms == 0 {
+            return bad("max_rooms_per_key and max_rooms must be at least 1");
+        }
+        if self.join_attempts_per_minute == 0 || self.lockout_seconds == 0 || self.idle_ttl_hours == 0 {
+            return bad("join_attempts_per_minute, lockout_seconds and idle_ttl_hours must be at least 1");
+        }
+        if self.packets_per_second == 0 || self.bytes_per_second < 1024 {
+            return bad("packets_per_second must be at least 1 and bytes_per_second at least 1024");
+        }
+        if !(1000..=10_000_000).contains(&self.password_iterations) {
+            return bad("password_iterations must be from 1000 to 10000000");
+        }
+        Ok(())
+    }
+}
 
 /// The `rooms` section of the server config.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -67,8 +142,17 @@ pub struct RoomsConfig {
     /// The room network, `a.b.c.d/p` (p from 8 to 24), inside a private range.
     #[serde(default = "default_subnet")]
     pub subnet: String,
+    /// Rooms of the owner. Rooms made by users are not here.
     #[serde(default)]
     pub list: Vec<RoomConfig>,
+    /// Any client with a valid key may make rooms and join them with a password.
+    #[serde(default)]
+    pub user_rooms: bool,
+    /// Users (name or sub_id) who may do nothing with rooms.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banned: Vec<String>,
+    #[serde(default)]
+    pub limits: RoomLimits,
 }
 
 fn default_subnet() -> String {
@@ -77,19 +161,29 @@ fn default_subnet() -> String {
 
 impl Default for RoomsConfig {
     fn default() -> Self {
-        Self { subnet: default_subnet(), list: Vec::new() }
+        Self { subnet: default_subnet(), list: Vec::new(), user_rooms: false, banned: Vec::new(), limits: RoomLimits::default() }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RoomConfig {
     pub name: String,
-    /// Who may join: the `name` or the `sub_id` of a user in `access_keys`.
+    /// Who may join without a password: the `name` or the `sub_id` of a user
+    /// in `access_keys`.
     #[serde(default)]
     pub members: Vec<String>,
-    /// What may pass between members, as `udp/34197`.
+    /// What may pass between members, as `udp/34197`, `tcp/25565`, `icmp`.
+    /// Empty: no filter, everything passes (ICMP included).
     #[serde(default)]
     pub ports: Vec<String>,
+    /// A salted hash (`ostp rooms password`): anyone with a valid key who
+    /// knows the password may join. Absent: only `members`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// Shown in every user's room list (a room with a password is joined by
+    /// name and password either way).
+    #[serde(default)]
+    pub listed: bool,
 }
 
 /// Whether a user (by its `name` and `sub_id`) is what a `members` entry names.
@@ -97,24 +191,120 @@ pub fn member_matches(id: &str, name: Option<&str>, sub_id: Option<&str>) -> boo
     !id.is_empty() && (name == Some(id) || sub_id == Some(id))
 }
 
-fn parse_port(text: &str) -> Result<u16, String> {
-    let (proto, number) = text
-        .trim()
-        .split_once('/')
-        .ok_or_else(|| format!("port \"{text}\": write it as udp/34197"))?;
-    match proto.to_ascii_lowercase().as_str() {
-        "udp" => {}
-        "tcp" => return Err(format!("port \"{text}\": only UDP passes between members in this version")),
-        _ => return Err(format!("port \"{text}\": the protocol must be udp")),
+/// One rule of a port filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    Icmp,
+    Udp(u16),
+    Tcp(u16),
+}
+
+pub fn parse_rule(text: &str) -> Result<Rule, String> {
+    let t = text.trim().to_ascii_lowercase();
+    if t == "icmp" {
+        return Ok(Rule::Icmp);
     }
-    match number.parse::<u16>() {
-        Ok(p) if p != 0 => Ok(p),
-        _ => Err(format!("port \"{text}\": the port must be a number from 1 to 65535")),
+    let (proto, number) = t.split_once('/').ok_or_else(|| format!("\"{text}\": write it as udp/34197, tcp/25565 or icmp"))?;
+    let port = match number.parse::<u16>() {
+        Ok(p) if p != 0 => p,
+        _ => return Err(format!("\"{text}\": the port must be a number from 1 to 65535")),
+    };
+    match proto {
+        "udp" => Ok(Rule::Udp(port)),
+        "tcp" => Ok(Rule::Tcp(port)),
+        _ => Err(format!("\"{text}\": the protocol must be udp, tcp or icmp")),
     }
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= ROOM_NAME_MAX && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+/// A room's port filter. Empty is off: every IPv4 packet between members
+/// passes. Otherwise a TCP or UDP packet passes when its source or its
+/// destination port is listed (the answer of a listed service has the listed
+/// port as its source), an ICMP one when `icmp` is listed; anything else, and
+/// any fragment, is dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter(Vec<Rule>);
+
+impl Filter {
+    pub fn parse(rules: &[String]) -> Result<Self, String> {
+        rules.iter().map(|r| parse_rule(r)).collect::<Result<Vec<_>, _>>().map(Filter)
+    }
+
+    pub fn is_off(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|r| match r {
+                Rule::Icmp => "icmp".to_string(),
+                Rule::Udp(p) => format!("udp/{p}"),
+                Rule::Tcp(p) => format!("tcp/{p}"),
+            })
+            .collect()
+    }
+
+    /// `packet` is a checked IPv4 packet (see `check_packet`).
+    pub fn allows(&self, packet: &[u8]) -> bool {
+        if self.is_off() {
+            return true;
+        }
+        let ihl = usize::from(packet[0] & 0x0f) * 4;
+        let fragment = packet[6] & 0x3f != 0 || packet[7] != 0;
+        if fragment {
+            return false;
+        }
+        match packet[9] {
+            1 => self.0.contains(&Rule::Icmp),
+            6 | 17 => {
+                if packet.len() < ihl + 4 {
+                    return false;
+                }
+                let src = u16::from_be_bytes([packet[ihl], packet[ihl + 1]]);
+                let dst = u16::from_be_bytes([packet[ihl + 2], packet[ihl + 3]]);
+                let tcp = packet[9] == 6;
+                let rule = |p: u16| if tcp { Rule::Tcp(p) } else { Rule::Udp(p) };
+                self.0.contains(&rule(src)) || self.0.contains(&rule(dst))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A room name made by a user, or a display name: trimmed by the caller,
+/// letters, digits, space, `-` and `_`.
+fn clean_chars(text: &str, max: usize) -> bool {
+    let n = text.chars().count();
+    n >= 1 && n <= max && !text.starts_with(' ') && !text.ends_with(' ') && text.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+}
+
+/// A room name made by a user: 1 to 32 characters.
+pub fn valid_room_name(name: &str) -> bool {
+    clean_chars(name, NAME_MAX)
+}
+
+/// A display name: 1 to 24 characters, the same charset.
+pub fn valid_nick(nick: &str) -> bool {
+    clean_chars(nick, NICK_MAX)
+}
+
+/// The names of the owner's rooms may also hold a dot.
+fn valid_admin_name(name: &str) -> bool {
+    let n = name.chars().count();
+    n >= 1 && n <= NAME_MAX && name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')) && name.trim() == name
+}
+
+/// A room's name for a log line: not in `strict` mode.
+pub fn shown(name: &str) -> String {
+    if ostp_core::logpriv::privacy() == ostp_core::logpriv::Privacy::Strict {
+        "<room>".to_string()
+    } else {
+        format!("\"{name}\"")
+    }
+}
+
+fn lname(name: &str) -> String {
+    name.to_lowercase()
 }
 
 impl RoomsConfig {
@@ -122,43 +312,46 @@ impl RoomsConfig {
     /// panel) and when the server reads it.
     pub fn validate(&self) -> Result<(), String> {
         Subnet::parse(&self.subnet)?;
+        self.limits.validate()?;
         let mut names = HashSet::new();
         for room in &self.list {
-            if !valid_name(&room.name) {
-                return Err(format!(
-                    "room name \"{}\": use 1 to {ROOM_NAME_MAX} letters, digits, - _ .",
-                    room.name
-                ));
+            if !valid_admin_name(&room.name) {
+                return Err(format!("room name \"{}\": use 1 to {NAME_MAX} letters, digits, space, - _ .", room.name));
             }
-            if !names.insert(room.name.as_str()) {
-                return Err(format!("room \"{}\" is listed twice", room.name));
+            if !names.insert(lname(&room.name)) {
+                return Err(format!("room \"{}\" is listed twice (names are not case sensitive)", room.name));
             }
-            if room.ports.is_empty() {
-                return Err(format!("room \"{}\" lists no ports: nothing could pass (e.g. \"udp/34197\")", room.name));
+            if room.ports.len() > 32 {
+                return Err(format!("room \"{}\" lists more than 32 ports", room.name));
             }
-            if room.ports.len() > ROOM_MAX_PORTS {
-                return Err(format!("room \"{}\" lists more than {ROOM_MAX_PORTS} ports", room.name));
-            }
-            for p in &room.ports {
-                parse_port(p).map_err(|e| format!("room \"{}\": {e}", room.name))?;
+            Filter::parse(&room.ports).map_err(|e| format!("room \"{}\": port {e}", room.name))?;
+            if let Some(p) = &room.password {
+                if !crate::password::is_hash(p) {
+                    return Err(format!("room \"{}\": the password must be a hash made by `ostp rooms password`", room.name));
+                }
             }
             let mut members = HashSet::new();
             for m in &room.members {
-                if m.is_empty() || m.len() > ROOM_NAME_MAX {
-                    return Err(format!("room \"{}\": a member must be a user name or sub_id (1 to {ROOM_NAME_MAX} characters)", room.name));
+                if m.is_empty() || m.chars().count() > 128 {
+                    return Err(format!("room \"{}\": a member must be a user name or sub_id", room.name));
                 }
                 if !members.insert(m.as_str()) {
                     return Err(format!("room \"{}\": member \"{m}\" is listed twice", room.name));
                 }
             }
         }
+        for b in &self.banned {
+            if b.is_empty() {
+                return Err("rooms.banned: an entry must be a user name or sub_id".to_string());
+            }
+        }
         Ok(())
     }
 
     /// The section of a parsed config file; absent or null is "no rooms".
-    pub fn from_value(section: Option<&serde_json::Value>) -> Result<Self, String> {
+    pub fn from_value(section: Option<&Value>) -> Result<Self, String> {
         match section {
-            None | Some(serde_json::Value::Null) => Ok(Self::default()),
+            None | Some(Value::Null) => Ok(Self::default()),
             Some(v) => {
                 let cfg: Self = serde_json::from_value(v.clone()).map_err(|e| format!("the rooms section does not parse: {e}"))?;
                 cfg.validate()?;
@@ -168,21 +361,23 @@ impl RoomsConfig {
     }
 
     fn room_mut(&mut self, name: &str) -> Result<&mut RoomConfig, String> {
-        self.list.iter_mut().find(|r| r.name == name).ok_or_else(|| format!("no room \"{name}\""))
+        let ln = lname(name);
+        self.list.iter_mut().find(|r| lname(&r.name) == ln).ok_or_else(|| format!("no room \"{name}\""))
     }
 
-    /// Adds a room (with its ports, and members if given). Validated by the caller.
-    pub fn add_room(&mut self, name: &str, ports: Vec<String>, members: Vec<String>) -> Result<(), String> {
-        if self.list.iter().any(|r| r.name == name) {
+    /// Adds a room. Validated by the caller.
+    pub fn add_room(&mut self, name: &str, ports: Vec<String>, members: Vec<String>, password: Option<String>, listed: bool) -> Result<(), String> {
+        if self.list.iter().any(|r| lname(&r.name) == lname(name)) {
             return Err(format!("room \"{name}\" exists already"));
         }
-        self.list.push(RoomConfig { name: name.to_string(), members, ports });
+        self.list.push(RoomConfig { name: name.to_string(), members, ports, password, listed });
         Ok(())
     }
 
     pub fn remove_room(&mut self, name: &str) -> Result<(), String> {
+        let ln = lname(name);
         let before = self.list.len();
-        self.list.retain(|r| r.name != name);
+        self.list.retain(|r| lname(&r.name) != ln);
         if self.list.len() == before {
             return Err(format!("no room \"{name}\""));
         }
@@ -212,6 +407,33 @@ impl RoomsConfig {
         self.room_mut(room)?.ports = ports;
         Ok(())
     }
+
+    pub fn set_password(&mut self, room: &str, hash: Option<String>) -> Result<(), String> {
+        self.room_mut(room)?.password = hash;
+        Ok(())
+    }
+
+    pub fn set_listed(&mut self, room: &str, listed: bool) -> Result<(), String> {
+        self.room_mut(room)?.listed = listed;
+        Ok(())
+    }
+
+    pub fn ban(&mut self, user: &str) -> Result<(), String> {
+        if self.banned.iter().any(|b| b == user) {
+            return Err(format!("\"{user}\" is banned from rooms already"));
+        }
+        self.banned.push(user.to_string());
+        Ok(())
+    }
+
+    pub fn unban(&mut self, user: &str) -> Result<(), String> {
+        let before = self.banned.len();
+        self.banned.retain(|b| b != user);
+        if self.banned.len() == before {
+            return Err(format!("\"{user}\" is not banned from rooms"));
+        }
+        Ok(())
+    }
 }
 
 // ── The network and its addresses ────────────────────────────────────────────
@@ -225,10 +447,7 @@ pub struct Subnet {
 
 impl Subnet {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let (ip, bits) = text
-            .trim()
-            .split_once('/')
-            .ok_or_else(|| format!("subnet \"{text}\": write it as 10.88.0.0/16"))?;
+        let (ip, bits) = text.trim().split_once('/').ok_or_else(|| format!("subnet \"{text}\": write it as 10.88.0.0/16"))?;
         let ip: Ipv4Addr = ip.parse().map_err(|_| format!("subnet \"{text}\": not an IPv4 address"))?;
         let prefix: u8 = bits.parse().map_err(|_| format!("subnet \"{text}\": the prefix is not a number"))?;
         if !(8..=24).contains(&prefix) {
@@ -264,6 +483,10 @@ impl Subnet {
         Ipv4Addr::from(self.net)
     }
 
+    pub fn broadcast(&self) -> Ipv4Addr {
+        Ipv4Addr::from(self.net | !Self::mask(self.prefix))
+    }
+
     /// Addresses a member may get: all but the network and broadcast ones.
     fn hosts(&self) -> u32 {
         (1u32 << (32 - u32::from(self.prefix))) - 2
@@ -287,144 +510,193 @@ fn fnv1a(parts: &[&str]) -> u64 {
     h
 }
 
+/// The first free address from the one the parts hash to; `None` when the
+/// network is full.
+fn alloc(subnet: &Subnet, taken: &HashSet<Ipv4Addr>, parts: &[&str]) -> Option<Ipv4Addr> {
+    let cap = subnet.hosts();
+    let start = (fnv1a(parts) % u64::from(cap)) as u32;
+    (0..cap).map(|i| subnet.host((start + i) % cap)).find(|a| !taken.contains(a))
+}
+
+/// What identifies a key in the state file and the hub: not the key.
+pub fn key_id(key: &str) -> String {
+    hex::encode(&Sha256::digest(key.as_bytes())[..8])
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+// ── An IP packet, checked ────────────────────────────────────────────────────
+
+/// Why a packet is not passed (for the debug log), or its destination.
+fn check_packet(packet: &[u8], src: Ipv4Addr, subnet: &Subnet) -> Result<Ipv4Addr, &'static str> {
+    if packet.len() > ROOM_MTU {
+        return Err("larger than the room MTU");
+    }
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return Err("not an IPv4 packet");
+    }
+    let ihl = usize::from(packet[0] & 0x0f) * 4;
+    let total = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if ihl < 20 || total < ihl || total > packet.len() {
+        return Err("a malformed IPv4 header");
+    }
+    if Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]) != src {
+        return Err("the source is not the sender's room address");
+    }
+    let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    if dst.is_broadcast() || dst == subnet.broadcast() {
+        return Err("broadcast is not passed");
+    }
+    if dst.is_multicast() {
+        return Err("multicast is not passed");
+    }
+    if !subnet.contains(dst) {
+        return Err("the destination is not in the room network");
+    }
+    if packet[8] == 0 {
+        return Err("the TTL is 0");
+    }
+    Ok(dst)
+}
+
+// ── Rooms ────────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// In the config.
+    Admin,
+    /// Made by a user.
+    User,
+}
+
 #[derive(Debug, Clone)]
 pub struct Member {
-    /// The entry of `members` that named the user, as written.
-    pub entry: String,
-    /// The access key of the user.
-    pub key: String,
-    /// What the others see: the user's name, else its address.
+    pub key_id: String,
+    /// The display name the member joined with; empty until it first joins.
     pub name: String,
     pub addr: Ipv4Addr,
+    /// The config entry that named the user, for the owner's members; empty
+    /// for one who joined with a password.
+    pub entry: String,
+}
+
+impl Member {
+    fn fixed(&self) -> bool {
+        !self.entry.is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Room {
     pub name: String,
-    pub ports: Vec<u16>,
+    pub origin: Origin,
+    pub password: Option<String>,
+    pub listed: bool,
+    pub creator: Option<String>,
+    pub filter: Filter,
     pub members: Vec<Member>,
+    pub created: u64,
+    pub last_active: u64,
 }
 
 impl Room {
-    fn member(&self, key: &str) -> Option<&Member> {
-        self.members.iter().find(|m| m.key == key)
+    fn lname(&self) -> String {
+        lname(&self.name)
     }
 
-    fn lists(&self, port: u16) -> bool {
-        self.ports.contains(&port)
-    }
-
-    fn port_names(&self) -> Vec<String> {
-        self.ports.iter().map(|p| format!("udp/{p}")).collect()
+    fn member(&self, kid: &str) -> Option<&Member> {
+        self.members.iter().find(|m| m.key_id == kid)
     }
 }
 
-/// The configured rooms, resolved against the users: who is behind each
-/// member entry and which address each one has. Replaced as a whole on a
-/// reload.
-#[derive(Debug, Clone)]
-pub struct RoomTable {
-    subnet: Subnet,
-    rooms: Vec<Room>,
-    by_addr: HashMap<Ipv4Addr, (usize, usize)>,
+// ── Stored state ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredMember {
+    id: String,
+    name: String,
+    addr: Ipv4Addr,
 }
 
-impl Default for RoomTable {
-    fn default() -> Self {
-        Self { subnet: Subnet::parse(DEFAULT_SUBNET).expect("the default subnet is valid"), rooms: Vec::new(), by_addr: HashMap::new() }
-    }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRoom {
+    name: String,
+    /// A salted hash, never a password.
+    password: String,
+    listed: bool,
+    creator: Option<String>,
+    created: u64,
+    last_active: u64,
+    members: Vec<StoredMember>,
 }
 
-impl RoomTable {
-    /// The table for `cfg` and the current users, and what could not be
-    /// resolved (a member that is no user, or two users of one name).
-    ///
-    /// A member's address is a hash of the room's name and the entry as it is
-    /// written, so it does not change when other rooms or members come and
-    /// go; only when two entries land on the same address does the later one
-    /// (in name order) take the next free one.
-    pub fn build(cfg: &RoomsConfig, keys: &HashMap<String, UserMeta>) -> Result<(Self, Vec<String>), String> {
-        cfg.validate()?;
-        let subnet = Subnet::parse(&cfg.subnet)?;
-        let mut warnings = Vec::new();
-        // (room index, member entry as written, key)
-        let mut resolved: Vec<(usize, String, String)> = Vec::new();
-        for (ri, room) in cfg.list.iter().enumerate() {
-            let mut seen_keys = HashSet::new();
-            for id in &room.members {
-                let hits: Vec<&String> = keys
-                    .iter()
-                    .filter(|(_, m)| member_matches(id, m.name.as_deref(), m.sub_id.as_deref()))
-                    .map(|(k, _)| k)
-                    .collect();
-                match hits.as_slice() {
-                    [] => warnings.push(format!("room \"{}\": \"{id}\" is no user of this server, skipped", room.name)),
-                    [key] => {
-                        if seen_keys.insert((*key).clone()) {
-                            resolved.push((ri, id.clone(), (*key).clone()));
-                        }
-                    }
-                    _ => warnings.push(format!("room \"{}\": more than one user is called \"{id}\", skipped", room.name)),
-                }
-            }
-        }
-        let mut order: Vec<usize> = (0..resolved.len()).collect();
-        order.sort_by(|&a, &b| (&cfg.list[resolved[a].0].name, &resolved[a].1).cmp(&(&cfg.list[resolved[b].0].name, &resolved[b].1)));
-        let capacity = subnet.hosts();
-        if resolved.len() as u64 > u64::from(capacity) {
-            return Err(format!("the room network has {capacity} addresses for {} members: widen the subnet", resolved.len()));
-        }
-        let mut taken: HashSet<u32> = HashSet::new();
-        let mut addr_of: HashMap<usize, Ipv4Addr> = HashMap::new();
-        for i in order {
-            let (ri, id, _) = &resolved[i];
-            let mut slot = (fnv1a(&[cfg.list[*ri].name.as_str(), id.as_str()]) % u64::from(capacity)) as u32;
-            while !taken.insert(slot) {
-                slot = (slot + 1) % capacity;
-            }
-            addr_of.insert(i, subnet.host(slot));
-        }
-        let mut rooms: Vec<Room> = cfg
-            .list
-            .iter()
-            .map(|r| Room {
-                name: r.name.clone(),
-                ports: r.ports.iter().filter_map(|p| parse_port(p).ok()).collect(),
-                members: Vec::new(),
-            })
-            .collect();
-        for (i, (ri, entry, key)) in resolved.iter().enumerate() {
-            let addr = addr_of[&i];
-            let name = keys.get(key).and_then(|m| m.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| addr.to_string());
-            rooms[*ri].members.push(Member { entry: entry.clone(), key: key.clone(), name, addr });
-        }
-        let mut by_addr = HashMap::new();
-        for (ri, room) in rooms.iter().enumerate() {
-            for (mi, m) in room.members.iter().enumerate() {
-                by_addr.insert(m.addr, (ri, mi));
-            }
-        }
-        Ok((RoomTable { subnet, rooms, by_addr }, warnings))
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StoredState {
+    #[serde(default)]
+    rooms: Vec<StoredRoom>,
+    /// Members of the owner's rooms who joined with a password, by room.
+    #[serde(default)]
+    members: HashMap<String, Vec<StoredMember>>,
+}
+
+fn to_stored(m: &Member) -> StoredMember {
+    StoredMember { id: m.key_id.clone(), name: m.name.clone(), addr: m.addr }
+}
+
+fn from_stored(m: &StoredMember) -> Member {
+    Member { key_id: m.id.clone(), name: m.name.clone(), addr: m.addr, entry: String::new() }
+}
+
+// ── Failed attempts ──────────────────────────────────────────────────────────
+
+#[derive(Debug, Default)]
+struct Attempt {
+    fails: Vec<u64>,
+    locked_until: u64,
+    strikes: u32,
+    last: u64,
+}
+
+/// Failed joins and creations, by key and by room name. A lockout starts when
+/// `limit` failures fall within a minute and doubles with each repeat.
+#[derive(Debug, Default)]
+struct Limiter {
+    map: HashMap<String, Attempt>,
+}
+
+impl Limiter {
+    /// Seconds left of a lockout of any of `ids`.
+    fn locked(&self, ids: &[&str], now: u64) -> Option<u64> {
+        ids.iter().filter_map(|id| self.map.get(*id)).filter(|a| a.locked_until > now).map(|a| a.locked_until - now).max()
     }
 
-    fn room(&self, name: &str) -> Option<(usize, &Room)> {
-        self.rooms.iter().enumerate().find(|(_, r)| r.name == name)
+    fn fail(&mut self, id: &str, now: u64, limits: &RoomLimits) {
+        if self.map.len() > 10_000 {
+            self.map.retain(|_, a| a.locked_until > now || now.saturating_sub(a.last) < 3600);
+        }
+        let a = self.map.entry(id.to_string()).or_default();
+        // A quiet hour forgives the strikes.
+        if now.saturating_sub(a.last) > 3600 && a.locked_until <= now {
+            a.strikes = 0;
+        }
+        a.last = now;
+        a.fails.retain(|t| now.saturating_sub(*t) < 60);
+        a.fails.push(now);
+        if a.fails.len() as u32 >= limits.join_attempts_per_minute {
+            let shift = a.strikes.min(16);
+            let secs = limits.lockout_seconds.saturating_mul(1u64 << shift).min(3600);
+            a.locked_until = now + secs;
+            a.strikes += 1;
+            a.fails.clear();
+        }
     }
 
-    pub fn subnet(&self) -> Subnet {
-        self.subnet
-    }
-
-    /// `(entry as written, name shown to the others, address)` of a room's
-    /// members that resolved to a user.
-    pub fn addresses(&self, room: &str) -> Vec<(String, String, Ipv4Addr)> {
-        self.room(room)
-            .map(|(_, r)| r.members.iter().map(|m| (m.entry.clone(), m.name.clone(), m.addr)).collect())
-            .unwrap_or_default()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.rooms.is_empty()
+    fn ok(&mut self, id: &str) {
+        if let Some(a) = self.map.get_mut(id) {
+            a.fails.clear();
+        }
     }
 }
 
@@ -443,6 +715,8 @@ pub(crate) struct RoomDelivery {
     pub session_id: u32,
     pub stream_id: u32,
     pub msg: RelayMessage,
+    /// The stream is over after this message: the shard closes it.
+    pub end: bool,
     /// The queue this delivery counted in; the shard takes it out when it
     /// handles the delivery (`MAX_PENDING`).
     pub pending: Arc<AtomicUsize>,
@@ -458,88 +732,207 @@ struct Target {
 struct Outbox(Vec<(usize, RoomDelivery)>);
 
 impl Outbox {
-    fn push(&mut self, to: &Target, msg: RelayMessage) {
+    fn push(&mut self, to: &Target, msg: RelayMessage, end: bool) {
         to.pending.fetch_add(1, Ordering::Relaxed);
-        self.0.push((
-            to.at.shard,
-            RoomDelivery { session_id: to.at.session_id, stream_id: to.at.stream_id, msg, pending: to.pending.clone() },
-        ));
+        self.0.push((to.at.shard, RoomDelivery { session_id: to.at.session_id, stream_id: to.at.stream_id, msg, end, pending: to.pending.clone() }));
+    }
+
+    /// A JSON document, in as many pieces as fit a datagram.
+    fn event(&mut self, to: &Target, doc: &Value, end: bool) {
+        let bytes = serde_json::to_vec(doc).unwrap_or_default();
+        let pieces = ostp_core::relay::room_event_messages(&bytes, EVENT_PIECE);
+        let last = pieces.len().saturating_sub(1);
+        for (i, p) in pieces.into_iter().enumerate() {
+            self.push(to, p, end && i == last);
+        }
     }
 }
 
-/// The numbers a host sees as the sources of one joiner's datagrams: each of
-/// the joiner's UDP associations is one flow.
-#[derive(Default)]
-struct Flows {
-    by_stream: HashMap<StreamAt, (u16, Instant)>,
-    by_port: HashMap<u16, StreamAt>,
-    next: u16,
+/// A member's allowance of packets and bytes.
+struct Bucket {
+    packets: f64,
+    bytes: f64,
+    at: Instant,
 }
 
-impl Flows {
-    fn port_for(&mut self, at: StreamAt, now: Instant) -> Option<u16> {
-        if let Some((port, last)) = self.by_stream.get_mut(&at) {
-            *last = now;
-            return Some(*port);
-        }
-        if self.by_stream.len() >= MAX_FLOWS {
-            let idle: Vec<StreamAt> = self
-                .by_stream
-                .iter()
-                .filter(|(_, (_, last))| now.duration_since(*last) >= FLOW_IDLE)
-                .map(|(at, _)| *at)
-                .collect();
-            for at in idle {
-                if let Some((port, _)) = self.by_stream.remove(&at) {
-                    self.by_port.remove(&port);
-                }
-            }
-            if self.by_stream.len() >= MAX_FLOWS {
-                return None;
-            }
-        }
-        let (lo, hi) = (*FLOW_PORTS.start(), *FLOW_PORTS.end());
-        let mut candidate = if self.next < lo { lo } else { self.next };
-        loop {
-            if !self.by_port.contains_key(&candidate) {
-                break;
-            }
-            candidate = if candidate >= hi { lo } else { candidate + 1 };
-        }
-        self.next = if candidate >= hi { lo } else { candidate + 1 };
-        self.by_stream.insert(at, (candidate, now));
-        self.by_port.insert(candidate, at);
-        Some(candidate)
+impl Bucket {
+    fn new(limits: &RoomLimits, now: Instant) -> Self {
+        Self { packets: f64::from(limits.packets_per_second), bytes: limits.bytes_per_second as f64, at: now }
     }
 
-    fn stream_of(&self, port: u16) -> Option<StreamAt> {
-        self.by_port.get(&port).copied()
+    fn allow(&mut self, limits: &RoomLimits, now: Instant, len: usize) -> bool {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        let (pps, bps) = (f64::from(limits.packets_per_second), limits.bytes_per_second as f64);
+        self.packets = (self.packets + dt * pps).min(pps);
+        self.bytes = (self.bytes + dt * bps).min(bps);
+        if self.packets < 1.0 || self.bytes < len as f64 {
+            return false;
+        }
+        self.packets -= 1.0;
+        self.bytes -= len as f64;
+        true
     }
 }
 
 struct Live {
     token: u64,
     target: Target,
-    flows: Flows,
+    bucket: Bucket,
+}
+
+/// A refusal, with a code an app can act on and words for the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+fn err(code: &'static str, message: impl Into<String>) -> RoomError {
+    RoomError { code, message: message.into() }
+}
+
+impl std::fmt::Display for RoomError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+fn disabled() -> RoomError {
+    err("rooms_disabled", "rooms are disabled for this key")
+}
+
+fn denied() -> RoomError {
+    err("denied", "there is no such room, or the password is wrong")
 }
 
 struct HubState {
-    table: Arc<RoomTable>,
-    /// Members that are joined: (room, key).
+    cfg: RoomsConfig,
+    subnet: Subnet,
+    banned: HashSet<String>,
+    rooms: Vec<Room>,
+    /// Members of the owner's rooms who joined with a password, until the
+    /// room is applied (they are read before the config).
+    stash: HashMap<String, Vec<Member>>,
+    by_addr: HashMap<Ipv4Addr, (String, String)>,
     live: HashMap<(String, String), Live>,
+    limiter: Limiter,
     next_token: u64,
+    store: Option<PathBuf>,
 }
 
-/// What became of a datagram aimed at the room network.
+impl HubState {
+    fn enabled(&self) -> bool {
+        !self.cfg.list.is_empty() || self.cfg.user_rooms
+    }
+
+    fn find(&self, ln: &str) -> Option<usize> {
+        self.rooms.iter().position(|r| r.lname() == ln)
+    }
+
+    fn reindex(&mut self) {
+        self.by_addr.clear();
+        for r in &self.rooms {
+            for m in &r.members {
+                self.by_addr.insert(m.addr, (r.lname(), m.key_id.clone()));
+            }
+        }
+    }
+
+    fn live_room_of(&self, kid: &str) -> Option<String> {
+        self.live.keys().find(|(_, k)| k == kid).map(|(r, _)| r.clone())
+    }
+
+    fn online(&self, room: &Room, kid: &str) -> bool {
+        self.live.contains_key(&(room.lname(), kid.to_string()))
+    }
+
+    fn taken(&self) -> HashSet<Ipv4Addr> {
+        self.rooms.iter().flat_map(|r| r.members.iter().map(|m| m.addr)).collect()
+    }
+
+    fn members_json(&self, room: &Room) -> Vec<Value> {
+        room.members.iter().map(|m| json!({ "addr": m.addr.to_string(), "name": m.name, "online": self.online(room, &m.key_id) })).collect()
+    }
+
+    /// What a member is told when it is in: its address, the room, the others.
+    fn joined_doc(&self, room: &Room, me: &Member, req_id: Option<u64>) -> Value {
+        json!({
+            "ev": "joined",
+            "id": req_id,
+            "room": room.name,
+            "addr": me.addr.to_string(),
+            "prefix": self.subnet.prefix(),
+            "me": me.name,
+            "creator": room.creator.as_deref() == Some(me.key_id.as_str()),
+            "listed": room.listed,
+            "has_password": room.password.is_some(),
+            "ports": room.filter.names(),
+            "mtu": ROOM_MTU,
+            "members": self.members_json(room),
+        })
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.store else { return };
+        let mut state = StoredState::default();
+        for r in &self.rooms {
+            match (r.origin, &r.password) {
+                (Origin::User, Some(pw)) => state.rooms.push(StoredRoom {
+                    name: r.name.clone(),
+                    password: pw.clone(),
+                    listed: r.listed,
+                    creator: r.creator.clone(),
+                    created: r.created,
+                    last_active: r.last_active,
+                    members: r.members.iter().map(to_stored).collect(),
+                }),
+                (Origin::Admin, _) => {
+                    let dynamic: Vec<StoredMember> = r.members.iter().filter(|m| !m.fixed()).map(to_stored).collect();
+                    if !dynamic.is_empty() {
+                        state.members.insert(r.name.clone(), dynamic);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (name, ms) in &self.stash {
+            state.members.entry(name.clone()).or_insert_with(|| ms.iter().map(to_stored).collect());
+        }
+        let write = || -> std::io::Result<()> {
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&state).map_err(std::io::Error::other)?)?;
+            std::fs::rename(&tmp, path)
+        };
+        if let Err(e) = write() {
+            tracing::error!("rooms: the state could not be saved: {e}");
+        }
+    }
+}
+
+/// What became of a packet.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
-    /// Not for the room network: the server handles it as it always did.
-    NotRoom,
-    /// Handed to the member's shard.
     Delivered,
-    /// For the room network and refused (why, for the debug log). Never
-    /// forwarded anywhere.
+    /// Dropped, and why (for the debug log). Never forwarded anywhere.
     Dropped(&'static str),
+}
+
+/// What a join needs before it may go on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gate {
+    /// Nothing more is asked: a member, or an open room.
+    Open,
+    /// The password must match this hash (verify it off the packet loop).
+    Password { hash: String, listed: bool },
+}
+
+/// What the joiner proved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proof {
+    None,
+    /// The password matched this hash.
+    Hash(String),
 }
 
 /// The rooms of this server and who is in them right now. One per server,
@@ -547,34 +940,34 @@ pub(crate) enum Verdict {
 pub struct RoomHub {
     state: Mutex<HubState>,
     controls: OnceLock<Vec<UnboundedSender<Control>>>,
-    /// The room network in one word, 0 while there are no rooms: what every
-    /// UDP datagram of every client is asked about, so it takes no lock.
+    /// The room network in one word, 0 while rooms are off: what every
+    /// connection and datagram is asked about, so it takes no lock.
     network: AtomicU64,
 }
 
-/// `network` of a table: a flag, the address and the prefix.
-fn pack_network(table: &RoomTable) -> u64 {
-    if table.is_empty() {
+fn pack_network(subnet: &Subnet, on: bool) -> u64 {
+    if !on {
         return 0;
     }
-    (1 << 63) | (u64::from(u32::from(table.subnet.network())) << 8) | u64::from(table.subnet.prefix())
+    (1 << 63) | (u64::from(u32::from(subnet.network())) << 8) | u64::from(subnet.prefix())
 }
 
 impl Default for RoomHub {
     fn default() -> Self {
-        Self {
-            state: Mutex::new(HubState { table: Arc::new(RoomTable::default()), live: HashMap::new(), next_token: 0 }),
-            controls: OnceLock::new(),
-            network: AtomicU64::new(0),
-        }
+        Self::new(None)
     }
 }
 
-/// What the panel and the CLI show of one room.
+/// What the panel, the CLI and the API show of one room.
 #[derive(Debug, Clone, Serialize)]
 pub struct RoomView {
     pub name: String,
+    pub origin: &'static str,
+    pub listed: bool,
+    pub has_password: bool,
+    pub creator: Option<String>,
     pub ports: Vec<String>,
+    pub idle_hours: Option<u64>,
     pub members: Vec<MemberView>,
 }
 
@@ -583,9 +976,56 @@ pub struct MemberView {
     pub name: String,
     pub address: String,
     pub online: bool,
+    /// The config entry, for the owner's members.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub entry: String,
 }
 
 impl RoomHub {
+    /// A hub that keeps the rooms of users in `store` (none: in memory only).
+    pub fn new(store: Option<PathBuf>) -> Self {
+        let subnet = Subnet::parse(DEFAULT_SUBNET).expect("the default subnet is valid");
+        let mut state = HubState {
+            cfg: RoomsConfig::default(),
+            subnet,
+            banned: HashSet::new(),
+            rooms: Vec::new(),
+            stash: HashMap::new(),
+            by_addr: HashMap::new(),
+            live: HashMap::new(),
+            limiter: Limiter::default(),
+            next_token: 0,
+            store: store.clone(),
+        };
+        if let Some(path) = &store {
+            match std::fs::read(path) {
+                Ok(bytes) => match serde_json::from_slice::<StoredState>(&bytes) {
+                    Ok(stored) => {
+                        for r in stored.rooms {
+                            state.rooms.push(Room {
+                                name: r.name,
+                                origin: Origin::User,
+                                password: Some(r.password),
+                                listed: r.listed,
+                                creator: r.creator,
+                                filter: Filter::default(),
+                                members: r.members.iter().map(from_stored).collect(),
+                                created: r.created,
+                                last_active: r.last_active,
+                            });
+                        }
+                        state.stash = stored.members.iter().map(|(k, v)| (k.clone(), v.iter().map(from_stored).collect())).collect();
+                        state.reindex();
+                    }
+                    Err(e) => tracing::error!("rooms: {} does not parse, starting without it: {e}", path.display()),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::error!("rooms: {} cannot be read: {e}", path.display()),
+            }
+        }
+        Self { state: Mutex::new(state), controls: OnceLock::new(), network: AtomicU64::new(0) }
+    }
+
     /// The shards' control queues, in shard order. Set once, when they exist.
     pub(crate) fn set_controls(&self, controls: Vec<UnboundedSender<Control>>) {
         let _ = self.controls.set(controls);
@@ -608,20 +1048,21 @@ impl RoomHub {
         }
     }
 
-    /// Whether any room is configured. Without one the server treats the room
-    /// network like any other address.
+    /// Whether rooms exist on this server at all (the owner's, or users').
+    /// Without them the server treats the room network like any other address
+    /// and a client's rooms bit is not answered.
     pub fn is_enabled(&self) -> bool {
         self.network.load(Ordering::Relaxed) != 0
     }
 
-    /// The room network, while rooms are configured: closed to every other
-    /// way out of this server (`TargetPolicy`).
+    /// The room network, while rooms are on: closed to every other way out of
+    /// this server (`TargetPolicy`).
     pub fn closed_network(&self) -> Option<(Ipv4Addr, u8)> {
         let word = self.network.load(Ordering::Relaxed);
         (word != 0).then(|| (Ipv4Addr::from(((word >> 8) & 0xffff_ffff) as u32), (word & 0xff) as u8))
     }
 
-    /// Whether `ip` is in the room network (and rooms exist).
+    /// Whether `ip` is in the room network (and rooms are on).
     pub(crate) fn in_network(&self, ip: Ipv4Addr) -> bool {
         match self.closed_network() {
             Some((net, prefix)) => u32::from(ip) & (u32::MAX << (32 - u32::from(prefix))) == u32::from(net),
@@ -629,114 +1070,492 @@ impl RoomHub {
         }
     }
 
+    /// The `rooms` key of a session's server info: whether this key has rooms
+    /// here. Said inside the tunnel only.
+    pub fn info_for(&self, key: &str) -> Value {
+        let kid = key_id(key);
+        let st = self.lock();
+        let banned = st.banned.contains(&kid);
+        let available = !banned
+            && (st.cfg.user_rooms
+                || st.rooms.iter().any(|r| r.origin == Origin::Admin && (r.password.is_some() || r.listed || r.member(&kid).is_some())));
+        if !available {
+            return json!({ "available": false });
+        }
+        json!({
+            "available": true,
+            "user_rooms": st.cfg.user_rooms,
+            "min_password": st.cfg.limits.min_password,
+            "name_max": NAME_MAX,
+            "nick_max": NICK_MAX,
+        })
+    }
+
     /// Reads the `rooms` section of a parsed config against the users and
     /// applies it. A section that is wrong leaves the rooms as they were.
     /// Returns what could not be resolved, for the log.
-    pub fn apply_section(&self, section: Option<&serde_json::Value>, keys: &HashMap<String, UserMeta>) -> Result<Vec<String>, String> {
+    pub fn apply_section(&self, section: Option<&Value>, keys: &HashMap<String, UserMeta>) -> Result<Vec<String>, String> {
         let cfg = RoomsConfig::from_value(section)?;
         self.apply(&cfg, keys)
     }
 
     pub fn apply(&self, cfg: &RoomsConfig, keys: &HashMap<String, UserMeta>) -> Result<Vec<String>, String> {
-        let (table, warnings) = RoomTable::build(cfg, keys)?;
-        let table = Arc::new(table);
+        cfg.validate()?;
+        let subnet = Subnet::parse(&cfg.subnet)?;
+        let mut warnings = Vec::new();
+
+        // Users who may do nothing with rooms.
+        let mut banned = HashSet::new();
+        for entry in &cfg.banned {
+            let hits: Vec<&String> = keys.iter().filter(|(_, m)| member_matches(entry, m.name.as_deref(), m.sub_id.as_deref())).map(|(k, _)| k).collect();
+            if hits.is_empty() {
+                warnings.push(format!("banned: \"{entry}\" is no user of this server"));
+            }
+            if hits.len() > 1 {
+                warnings.push(format!("banned: more than one user is called \"{entry}\", all of them are banned"));
+            }
+            banned.extend(hits.into_iter().map(|k| key_id(k)));
+        }
+
+        // Who the owner's members are.
+        let mut resolved: Vec<Vec<(String, String)>> = Vec::new(); // per room: (entry, key_id)
+        for room in &cfg.list {
+            let mut seen = HashSet::new();
+            let mut list = Vec::new();
+            for id in &room.members {
+                let hits: Vec<&String> = keys.iter().filter(|(_, m)| member_matches(id, m.name.as_deref(), m.sub_id.as_deref())).map(|(k, _)| k).collect();
+                match hits.as_slice() {
+                    [] => warnings.push(format!("room \"{}\": \"{id}\" is no user of this server, skipped", room.name)),
+                    [key] => {
+                        let kid = key_id(key);
+                        if seen.insert(kid.clone()) {
+                            list.push((id.clone(), kid));
+                        }
+                    }
+                    _ => warnings.push(format!("room \"{}\": more than one user is called \"{id}\", skipped", room.name)),
+                }
+            }
+            resolved.push(list);
+        }
+
         let mut out = Outbox::default();
         {
             let mut st = self.lock();
-            let old = std::mem::replace(&mut st.table, table.clone());
-            self.network.store(pack_network(&table), Ordering::Relaxed);
-            // Members that may no longer be here are told and let go.
-            let gone: Vec<(String, String)> = st
-                .live
-                .keys()
-                .filter(|(room, key)| !table.room(room).is_some_and(|(_, r)| r.member(key).is_some()))
-                .cloned()
-                .collect();
-            for k in gone {
-                if let Some(live) = st.live.remove(&k) {
-                    out.push(&live.target, RelayMessage::Error(format!("you are no longer a member of room \"{}\"", k.0)));
+            let old = std::mem::take(&mut st.rooms);
+            let mut stash = std::mem::take(&mut st.stash);
+            let was_user: HashSet<String> = old.iter().filter(|r| r.origin == Origin::User).map(|r| r.lname()).collect();
+            let mut rooms: Vec<Room> = Vec::new();
+            let mut taken: HashSet<Ipv4Addr> = HashSet::new();
+            let mut dropped_user = false;
+
+            // Rooms of users stay while the owner allows them.
+            for r in old.iter().filter(|r| r.origin == Origin::User) {
+                if cfg.user_rooms {
+                    let mut r = r.clone();
+                    r.members.retain(|m| !banned.contains(&m.key_id));
+                    taken.extend(r.members.iter().map(|m| m.addr));
+                    rooms.push(r);
+                } else {
+                    dropped_user = true;
                 }
             }
-            // Members that are still here see the room as it is now: their own
-            // address and ports, and who is in it (whoever vanished from the
-            // list is shown offline first).
-            let viewers: Vec<(String, String)> = st.live.keys().cloned().collect();
-            for (room_name, key) in viewers {
-                let Some((_, room)) = table.room(&room_name) else { continue };
-                let Some(me) = room.member(&key) else { continue };
-                let Some(live) = st.live.get(&(room_name.clone(), key.clone())) else { continue };
-                if let Some((_, old_room)) = old.room(&room_name) {
-                    for m in &old_room.members {
-                        if m.key != key && room.member(&m.key).is_none() {
-                            out.push(&live.target, RelayMessage::RoomPeer { addr: m.addr, online: false, name: m.name.clone() });
+            if dropped_user {
+                tracing::info!("rooms: rooms made by users are turned off, {} removed", was_user.len());
+            }
+
+            // The owner's rooms, with who joined them by password.
+            let mut dynamic: Vec<Vec<Member>> = Vec::new();
+            for rc in &cfg.list {
+                let ln = lname(&rc.name);
+                let prev = old.iter().find(|r| r.origin == Origin::Admin && r.lname() == ln);
+                let mut dynm: Vec<Member> = match prev {
+                    Some(p) => p.members.iter().filter(|m| !m.fixed()).cloned().collect(),
+                    None => stash.remove(&rc.name).or_else(|| stash.remove(&ln)).unwrap_or_default(),
+                };
+                dynm.retain(|m| !banned.contains(&m.key_id));
+                taken.extend(dynm.iter().map(|m| m.addr));
+                dynamic.push(dynm);
+            }
+            let mut order: Vec<usize> = (0..cfg.list.len()).collect();
+            order.sort_by_key(|&i| lname(&cfg.list[i].name));
+            let mut built: HashMap<usize, Room> = HashMap::new();
+            for i in order {
+                let rc = &cfg.list[i];
+                let ln = lname(&rc.name);
+                let prev = old.iter().find(|r| r.origin == Origin::Admin && r.lname() == ln);
+                let mut members: Vec<Member> = Vec::new();
+                let mut by_entry = resolved[i].clone();
+                by_entry.sort();
+                for (entry, kid) in by_entry {
+                    // The owner's entry wins over an earlier password join.
+                    dynamic[i].retain(|m| m.key_id != kid);
+                    let name = prev.and_then(|p| p.member(&kid)).map(|m| m.name.clone()).unwrap_or_default();
+                    // A member keeps its address; a new one gets the one its entry hashes to.
+                    let addr = match prev.and_then(|p| p.member(&kid)).filter(|m| m.fixed()) {
+                        Some(m) if !taken.contains(&m.addr) => Some(m.addr),
+                        _ => alloc(&subnet, &taken, &[&rc.name, &entry]),
+                    };
+                    match addr {
+                        Some(addr) => {
+                            taken.insert(addr);
+                            members.push(Member { key_id: kid, name, addr, entry });
                         }
+                        None => warnings.push(format!("room \"{}\": the room network is full, \"{entry}\" skipped", rc.name)),
                     }
                 }
-                greet(&mut out, &st, &table, room, me, &live.target);
+                members.extend(std::mem::take(&mut dynamic[i]));
+                let filter = Filter::parse(&rc.ports)?;
+                let (created, last_active) = prev.map(|p| (p.created, p.last_active)).unwrap_or((now_secs(), now_secs()));
+                built.insert(
+                    i,
+                    Room { name: rc.name.clone(), origin: Origin::Admin, password: rc.password.clone(), listed: rc.listed, creator: None, filter, members, created, last_active },
+                );
             }
+            for i in 0..cfg.list.len() {
+                if let Some(r) = built.remove(&i) {
+                    rooms.push(r);
+                }
+            }
+            // A room of the owner takes a name a user's room had: the user's goes.
+            let mut seen = HashSet::new();
+            rooms.sort_by_key(|r| (r.origin == Origin::User, r.lname()));
+            rooms.retain(|r| seen.insert(r.lname()));
+            if rooms.iter().filter(|r| r.origin == Origin::User).count() > cfg.limits.max_rooms {
+                warnings.push("more rooms made by users than rooms.limits.max_rooms: nothing new can be made until some are gone".to_string());
+            }
+
+            let on = cfg.user_rooms || !cfg.list.is_empty();
+            st.cfg = cfg.clone();
+            st.subnet = subnet;
+            st.banned = banned.clone();
+            st.rooms = rooms;
+            st.stash = stash;
+            st.reindex();
+            self.network.store(pack_network(&subnet, on), Ordering::Relaxed);
+
+            // Members that may no longer be here are told and let go.
+            let live_keys: Vec<(String, String)> = st.live.keys().cloned().collect();
+            let mut changed_rooms: HashSet<String> = HashSet::new();
+            for (ln, kid) in live_keys {
+                let why = if banned.contains(&kid) {
+                    Some("rooms are disabled for this key".to_string())
+                } else {
+                    match st.find(&ln) {
+                        None if was_user.contains(&ln) && !cfg.user_rooms => Some("rooms made by users are turned off on this server".to_string()),
+                        None => Some("this room no longer exists".to_string()),
+                        Some(i) if st.rooms[i].member(&kid).is_none() => Some("you are no longer a member of this room".to_string()),
+                        Some(_) => None,
+                    }
+                };
+                if let Some(why) = why {
+                    if let Some(live) = st.live.remove(&(ln.clone(), kid)) {
+                        out.event(&live.target, &json!({ "ev": "ended", "room": ln, "message": why }), true);
+                    }
+                    changed_rooms.insert(ln);
+                }
+            }
+            // Members that are still here see the room as it is now.
+            let viewers: Vec<(String, String)> = st.live.keys().cloned().collect();
+            for (ln, kid) in viewers {
+                let Some(i) = st.find(&ln) else { continue };
+                let room = &st.rooms[i];
+                let Some(me) = room.member(&kid) else { continue };
+                if let Some(live) = st.live.get(&(ln.clone(), kid.clone())) {
+                    out.event(&live.target, &st.joined_doc(room, me, None), false);
+                }
+            }
+            st.save();
         }
         self.flush(out);
         Ok(warnings)
     }
 
-    /// `key` asks to join `room`, from the stream `at`. The greeting (its
-    /// address, the room's ports, the other members) is queued for the stream;
-    /// the others are told it is here. Returns the token the membership is
-    /// known by (`leave`). One answer for "no such room" and "not a member":
-    /// whoever is not in a room learns nothing about it.
-    pub(crate) fn join(&self, room: &str, key: &str, at: StreamAt) -> Result<u64, String> {
+    // ── What a client asks ───────────────────────────────────────────────
+
+    fn check_user(st: &HubState, kid: &str) -> Result<(), RoomError> {
+        if st.banned.contains(kid) {
+            return Err(disabled());
+        }
+        if !st.enabled() {
+            return Err(err("no_rooms", "this server has no rooms"));
+        }
+        Ok(())
+    }
+
+    /// The rooms this key may see: the listed ones, and the ones it is in.
+    pub fn list(&self, key: &str) -> Result<Value, RoomError> {
+        let kid = key_id(key);
+        let st = self.lock();
+        Self::check_user(&st, &kid)?;
+        let mut rooms: Vec<&Room> = st.rooms.iter().filter(|r| r.listed || r.member(&kid).is_some()).collect();
+        rooms.sort_by_key(|r| r.lname());
+        let rooms: Vec<Value> = rooms
+            .into_iter()
+            .map(|r| {
+                json!({
+                    "name": r.name,
+                    "members": r.members.len(),
+                    "online": r.members.iter().filter(|m| st.online(r, &m.key_id)).count(),
+                    "max": st.cfg.limits.max_members,
+                    "password": r.password.is_some(),
+                    "mine": r.member(&kid).is_some(),
+                    "creator": r.creator.as_deref() == Some(kid.as_str()),
+                })
+            })
+            .collect();
+        Ok(json!({ "ev": "list", "user_rooms": st.cfg.user_rooms, "rooms": rooms }))
+    }
+
+    /// The first step of a join: may this key try, and what must it prove?
+    pub fn gate(&self, key: &str, name: &str, nick: &str) -> Result<Gate, RoomError> {
+        self.gate_at(key, name, nick, now_secs())
+    }
+
+    fn gate_at(&self, key: &str, name: &str, nick: &str, now: u64) -> Result<Gate, RoomError> {
+        let kid = key_id(key);
+        let ln = lname(name.trim());
+        let mut st = self.lock();
+        Self::check_user(&st, &kid)?;
+        if !valid_nick(nick.trim()) {
+            return Err(err("bad_nick", format!("a display name is 1 to {NICK_MAX} letters, digits, spaces, - and _")));
+        }
+        if let Some(retry) = st.limiter.locked(&[&format!("k:{kid}"), &format!("r:{ln}")], now) {
+            return Err(err("rate_limited", format!("too many wrong tries: wait {retry} seconds")));
+        }
+        if let Some(cur) = st.live_room_of(&kid) {
+            if cur != ln {
+                return Err(err("busy", "you are in another room: leave it first"));
+            }
+        }
+        let limits = st.cfg.limits.clone();
+        let found = st.find(&ln).map(|i| (st.rooms[i].member(&kid).is_some(), st.rooms[i].password.clone(), st.rooms[i].listed));
+        match found {
+            Some((true, ..)) => Ok(Gate::Open),
+            Some((false, Some(hash), listed)) => Ok(Gate::Password { hash, listed }),
+            _ => {
+                st.limiter.fail(&format!("k:{kid}"), now, &limits);
+                st.limiter.fail(&format!("r:{ln}"), now, &limits);
+                Err(denied())
+            }
+        }
+    }
+
+    /// The password did not match (the caller verified it): counted, and
+    /// answered in words only for a room anyone can see.
+    pub fn wrong_password(&self, key: &str, name: &str, listed: bool) -> RoomError {
+        let kid = key_id(key);
+        let ln = lname(name.trim());
+        let mut st = self.lock();
+        let limits = st.cfg.limits.clone();
+        let now = now_secs();
+        st.limiter.fail(&format!("k:{kid}"), now, &limits);
+        st.limiter.fail(&format!("r:{ln}"), now, &limits);
+        if listed {
+            err("wrong_password", "the password is wrong")
+        } else {
+            denied()
+        }
+    }
+
+    /// Puts `key` in the room from the stream `at`. Returns the token the
+    /// membership is known by (`leave_live`). The joined news (its address,
+    /// the room, the others) is queued for the stream; the others are told it
+    /// is here.
+    pub(crate) fn enter(&self, key: &str, name: &str, proof: Proof, nick: &str, at: StreamAt, req_id: Option<u64>) -> Result<u64, RoomError> {
+        let kid = key_id(key);
+        let ln = lname(name.trim());
+        let nick = nick.trim().to_string();
         let mut out = Outbox::default();
         let token;
         {
             let mut st = self.lock();
-            let table = st.table.clone();
-            if table.is_empty() {
-                return Err("this server has no rooms".to_string());
+            Self::check_user(&st, &kid)?;
+            if !valid_nick(&nick) {
+                return Err(err("bad_nick", format!("a display name is 1 to {NICK_MAX} letters, digits, spaces, - and _")));
             }
-            let denied = || format!("no room \"{room}\" for this key");
-            let (_, r) = table.room(room).ok_or_else(denied)?;
-            let me = r.member(key).ok_or_else(denied)?;
+            let i = st.find(&ln).ok_or_else(denied)?;
+            let limits = st.cfg.limits.clone();
+            let member = st.rooms[i].member(&kid).is_some();
+            if !member {
+                match (&proof, &st.rooms[i].password) {
+                    (Proof::Hash(h), Some(p)) if h == p => {}
+                    _ => return Err(denied()),
+                }
+                if st.rooms[i].members.len() >= limits.max_members {
+                    return Err(err("room_full", format!("the room is full ({} members)", limits.max_members)));
+                }
+            }
+            if st.rooms[i].members.iter().any(|m| m.key_id != kid && lname(&m.name) == lname(&nick)) {
+                return Err(err("nick_taken", "someone in this room has this display name: choose another"));
+            }
+            if !member {
+                let taken = st.taken();
+                let subnet = st.subnet;
+                let addr = alloc(&subnet, &taken, &[&st.rooms[i].name, &kid]).ok_or_else(|| err("network_full", "the room network has no free address"))?;
+                st.rooms[i].members.push(Member { key_id: kid.clone(), name: nick.clone(), addr, entry: String::new() });
+                if st.rooms[i].creator.is_none() && st.rooms[i].origin == Origin::User {
+                    st.rooms[i].creator = Some(kid.clone());
+                }
+                st.reindex();
+            } else if let Some(m) = st.rooms[i].members.iter_mut().find(|m| m.key_id == kid) {
+                m.name = nick.clone();
+            }
+            st.rooms[i].last_active = now_secs();
+            st.limiter.ok(&format!("k:{kid}"));
+            st.limiter.ok(&format!("r:{ln}"));
             st.next_token += 1;
             token = st.next_token;
             let target = Target { at, pending: Arc::new(AtomicUsize::new(0)) };
-            let live = Live { token, target: target.clone(), flows: Flows::default() };
-            if let Some(old) = st.live.insert((r.name.clone(), key.to_string()), live) {
-                out.push(&old.target, RelayMessage::Error("this room was joined again with the same key; this connection is no longer in it".to_string()));
+            let live = Live { token, target: target.clone(), bucket: Bucket::new(&limits, Instant::now()) };
+            if let Some(old) = st.live.insert((ln.clone(), kid.clone()), live) {
+                out.event(&old.target, &json!({ "ev": "ended", "room": name, "message": "this room was joined again with the same key; this connection is no longer in it" }), true);
             }
-            greet(&mut out, &st, &table, r, me, &target);
-            for m in &r.members {
-                if m.key == key {
-                    continue;
-                }
-                if let Some(other) = st.live.get(&(r.name.clone(), m.key.clone())) {
-                    out.push(&other.target, RelayMessage::RoomPeer { addr: me.addr, online: true, name: me.name.clone() });
+            let room = &st.rooms[i];
+            let me = room.member(&kid).expect("just added");
+            out.event(&target, &st.joined_doc(room, me, req_id), false);
+            let peer = json!({ "ev": "peer", "room": room.name, "addr": me.addr.to_string(), "name": me.name, "online": true });
+            for m in &room.members {
+                if m.key_id != kid {
+                    if let Some(other) = st.live.get(&(ln.clone(), m.key_id.clone())) {
+                        out.event(&other.target, &peer, false);
+                    }
                 }
             }
+            st.save();
         }
         self.flush(out);
         Ok(token)
     }
 
-    /// The member's stream ended. A no-op when the member has joined again
-    /// since (a newer token).
-    pub(crate) fn leave(&self, room: &str, key: &str, token: u64) {
+    /// Joins with a password, all in one (tests, and callers that may block).
+    pub(crate) fn join_blocking(&self, key: &str, name: &str, password: Option<&str>, nick: &str, at: StreamAt, req_id: Option<u64>) -> Result<u64, RoomError> {
+        let proof = match self.gate(key, name, nick)? {
+            Gate::Open => Proof::None,
+            Gate::Password { hash, listed } => match password {
+                Some(p) if crate::password::verify(p, &hash) => Proof::Hash(hash),
+                _ => return Err(self.wrong_password(key, name, listed)),
+            },
+        };
+        self.enter(key, name, proof, nick, at, req_id)
+    }
+
+    /// The checks of a creation that need no hashing: refuse a weak password,
+    /// a bad name or nick, a taken name, a key with too many rooms, and count
+    /// the try.
+    pub fn check_create(&self, key: &str, name: &str, password: &str, nick: &str) -> Result<(), RoomError> {
+        let kid = key_id(key);
+        let now = now_secs();
+        let mut st = self.lock();
+        Self::check_user(&st, &kid)?;
+        if !st.cfg.user_rooms {
+            return Err(err("user_rooms_off", "this server does not allow rooms made by users"));
+        }
+        if let Some(retry) = st.limiter.locked(&[&format!("c:{kid}")], now) {
+            return Err(err("rate_limited", format!("too many tries: wait {retry} seconds")));
+        }
+        let limits = st.cfg.limits.clone();
+        let name = name.trim();
+        if !valid_room_name(name) {
+            return Err(err("bad_name", format!("a room name is 1 to {NAME_MAX} letters, digits, spaces, - and _")));
+        }
+        if !valid_nick(nick.trim()) {
+            return Err(err("bad_nick", format!("a display name is 1 to {NICK_MAX} letters, digits, spaces, - and _")));
+        }
+        if password.chars().count() < limits.min_password || password.len() > 256 {
+            return Err(err("weak_password", format!("the password must be at least {} characters", limits.min_password)));
+        }
+        if st.find(&lname(name)).is_some() {
+            return Err(err("name_taken", "a room with this name exists"));
+        }
+        if st.rooms.iter().filter(|r| r.creator.as_deref() == Some(kid.as_str())).count() >= limits.max_rooms_per_key {
+            return Err(err("too_many_rooms", format!("one key may have {} rooms: delete one first", limits.max_rooms_per_key)));
+        }
+        if st.rooms.iter().filter(|r| r.origin == Origin::User).count() >= limits.max_rooms {
+            return Err(err("server_full", "this server has as many rooms as it allows"));
+        }
+        if st.live_room_of(&kid).is_some() {
+            return Err(err("busy", "you are in a room: leave it first"));
+        }
+        // What goes on to the (slow) hashing is counted: a key may not make the
+        // server hash without end.
+        st.limiter.fail(&format!("c:{kid}"), now, &limits);
+        Ok(())
+    }
+
+    /// Makes the room (the password already hashed) and puts its creator in.
+    pub(crate) fn create(&self, key: &str, name: &str, hash: String, listed: bool, nick: &str, at: StreamAt, req_id: Option<u64>) -> Result<u64, RoomError> {
+        let kid = key_id(key);
+        let name = name.trim().to_string();
+        {
+            let mut st = self.lock();
+            Self::check_user(&st, &kid)?;
+            let limits = st.cfg.limits.clone();
+            if !st.cfg.user_rooms {
+                return Err(err("user_rooms_off", "this server does not allow rooms made by users"));
+            }
+            if !valid_room_name(&name) {
+                return Err(err("bad_name", "bad room name"));
+            }
+            if st.find(&lname(&name)).is_some() {
+                return Err(err("name_taken", "a room with this name exists"));
+            }
+            if st.rooms.iter().filter(|r| r.creator.as_deref() == Some(kid.as_str())).count() >= limits.max_rooms_per_key
+                || st.rooms.iter().filter(|r| r.origin == Origin::User).count() >= limits.max_rooms
+            {
+                return Err(err("too_many_rooms", "no more rooms can be made"));
+            }
+            let now = now_secs();
+            st.rooms.push(Room {
+                name: name.clone(),
+                origin: Origin::User,
+                password: Some(hash.clone()),
+                listed,
+                creator: Some(kid),
+                filter: Filter::default(),
+                members: Vec::new(),
+                created: now,
+                last_active: now,
+            });
+        }
+        // The creator joins like anyone who knows the password.
+        match self.enter(key, &name, Proof::Hash(hash), nick, at, req_id) {
+            Ok(t) => Ok(t),
+            Err(e) => {
+                let mut st = self.lock();
+                st.rooms.retain(|r| lname(&r.name) != lname(&name));
+                st.reindex();
+                Err(e)
+            }
+        }
+    }
+
+    pub(crate) fn create_blocking(&self, key: &str, name: &str, password: &str, listed: bool, nick: &str, at: StreamAt, req_id: Option<u64>) -> Result<u64, RoomError> {
+        self.check_create(key, name, password, nick)?;
+        let iterations = self.lock().cfg.limits.password_iterations;
+        self.create(key, name, crate::password::hash_with(password, iterations), listed, nick, at, req_id)
+    }
+
+    /// The member's stream ended. It stays a member, offline. A no-op when the
+    /// member has joined again since (a newer token).
+    pub(crate) fn leave_live(&self, room_ln: &str, kid: &str, token: u64) {
         let mut out = Outbox::default();
         {
             let mut st = self.lock();
-            let k = (room.to_string(), key.to_string());
+            let k = (room_ln.to_string(), kid.to_string());
             if st.live.get(&k).map(|l| l.token) != Some(token) {
                 return;
             }
             st.live.remove(&k);
-            let table = st.table.clone();
-            if let Some((_, r)) = table.room(room) {
-                if let Some(me) = r.member(key) {
-                    for m in &r.members {
-                        if m.key == key {
-                            continue;
-                        }
-                        if let Some(other) = st.live.get(&(r.name.clone(), m.key.clone())) {
-                            out.push(&other.target, RelayMessage::RoomPeer { addr: me.addr, online: false, name: me.name.clone() });
+            if let Some(i) = st.find(room_ln) {
+                st.rooms[i].last_active = now_secs();
+                let room = &st.rooms[i];
+                if let Some(me) = room.member(kid) {
+                    let peer = json!({ "ev": "peer", "room": room.name, "addr": me.addr.to_string(), "name": me.name, "online": false });
+                    for m in &room.members {
+                        if m.key_id != kid {
+                            if let Some(other) = st.live.get(&(room_ln.to_string(), m.key_id.clone())) {
+                                out.event(&other.target, &peer, false);
+                            }
                         }
                     }
                 }
@@ -745,523 +1564,370 @@ impl RoomHub {
         self.flush(out);
     }
 
-    /// A datagram of `key`'s association `from` to `dst:port`. For anything
-    /// in the room network this never answers `NotRoom`: it is delivered to a
-    /// member or dropped, whoever sent it and wherever it was meant to go.
-    pub(crate) fn deliver_udp(&self, key: &str, from: StreamAt, dst: Ipv4Addr, port: u16, data: &[u8]) -> Verdict {
+    /// Removes a member for good (it asked to leave, or was kicked) and tells
+    /// the rest. `reason` goes to the member's stream when it is open.
+    fn remove_member(&self, st: &mut HubState, out: &mut Outbox, ln: &str, kid: &str, reason: Option<&str>) {
+        let Some(i) = st.find(ln) else { return };
+        let Some(pos) = st.rooms[i].members.iter().position(|m| m.key_id == kid) else { return };
+        if st.rooms[i].members[pos].fixed() {
+            // The owner's own members are in the config: they only go offline.
+            if let Some(live) = st.live.remove(&(ln.to_string(), kid.to_string())) {
+                if let Some(r) = reason {
+                    out.event(&live.target, &json!({ "ev": "ended", "room": ln, "message": r }), true);
+                }
+            }
+            let room = &st.rooms[i];
+            let me = &room.members[pos];
+            let peer = json!({ "ev": "peer", "room": room.name, "addr": me.addr.to_string(), "name": me.name, "online": false });
+            for m in &room.members {
+                if m.key_id != kid {
+                    if let Some(other) = st.live.get(&(ln.to_string(), m.key_id.clone())) {
+                        out.event(&other.target, &peer, false);
+                    }
+                }
+            }
+            return;
+        }
+        let gone = st.rooms[i].members.remove(pos);
+        if st.rooms[i].creator.as_deref() == Some(kid) {
+            st.rooms[i].creator = st.rooms[i].members.first().map(|m| m.key_id.clone());
+        }
+        if let Some(live) = st.live.remove(&(ln.to_string(), kid.to_string())) {
+            if let Some(r) = reason {
+                out.event(&live.target, &json!({ "ev": "ended", "room": st.rooms[i].name, "message": r }), true);
+            }
+        }
+        st.reindex();
+        // The others see it leave: the room as it is now.
+        let room = &st.rooms[i];
+        let live_others: Vec<String> = room.members.iter().filter(|m| st.live.contains_key(&(ln.to_string(), m.key_id.clone()))).map(|m| m.key_id.clone()).collect();
+        for k in live_others {
+            if let (Some(me), Some(live)) = (room.member(&k), st.live.get(&(ln.to_string(), k.clone()))) {
+                out.event(&live.target, &st.joined_doc(room, me, None), false);
+            }
+        }
+        let _ = gone;
+    }
+
+    /// The member asks to leave the room for good.
+    pub fn leave(&self, key: &str, name: &str) -> Result<(), RoomError> {
+        let kid = key_id(key);
+        let ln = lname(name.trim());
+        let mut out = Outbox::default();
+        {
+            let mut st = self.lock();
+            Self::check_user(&st, &kid)?;
+            let i = st.find(&ln).ok_or_else(|| err("not_member", "you are not in this room"))?;
+            if st.rooms[i].member(&kid).is_none() {
+                return Err(err("not_member", "you are not in this room"));
+            }
+            self.remove_member(&mut st, &mut out, &ln, &kid, None);
+            st.save();
+        }
+        self.flush(out);
+        Ok(())
+    }
+
+    fn creator_of(st: &HubState, kid: &str, ln: &str) -> Result<usize, RoomError> {
+        let i = st.find(ln).ok_or_else(|| err("not_creator", "only the creator of a room may do this"))?;
+        if st.rooms[i].origin != Origin::User || st.rooms[i].creator.as_deref() != Some(kid) {
+            return Err(err("not_creator", "only the creator of a room may do this"));
+        }
+        Ok(i)
+    }
+
+    /// Whether `key` may change the room's password (and the password is fit).
+    pub fn check_passwd(&self, key: &str, name: &str, password: &str) -> Result<(), RoomError> {
+        let kid = key_id(key);
+        let ln = lname(name.trim());
+        let now = now_secs();
+        let mut st = self.lock();
+        Self::check_user(&st, &kid)?;
+        Self::creator_of(&st, &kid, &ln)?;
+        if let Some(retry) = st.limiter.locked(&[&format!("c:{kid}")], now) {
+            return Err(err("rate_limited", format!("too many tries: wait {retry} seconds")));
+        }
+        let limits = st.cfg.limits.clone();
+        if password.chars().count() < limits.min_password || password.len() > 256 {
+            return Err(err("weak_password", format!("the password must be at least {} characters", limits.min_password)));
+        }
+        st.limiter.fail(&format!("c:{kid}"), now, &limits);
+        Ok(())
+    }
+
+    pub fn password_iterations(&self) -> u32 {
+        self.lock().cfg.limits.password_iterations
+    }
+
+    pub fn set_password(&self, key: &str, name: &str, hash: String) -> Result<(), RoomError> {
+        let kid = key_id(key);
+        let ln = lname(name.trim());
+        let mut st = self.lock();
+        Self::check_user(&st, &kid)?;
+        let i = Self::creator_of(&st, &kid, &ln)?;
+        st.rooms[i].password = Some(hash);
+        st.save();
+        Ok(())
+    }
+
+    pub fn passwd_blocking(&self, key: &str, name: &str, password: &str) -> Result<(), RoomError> {
+        self.check_passwd(key, name, password)?;
+        let hash = crate::password::hash_with(password, self.password_iterations());
+        self.set_password(key, name, hash)
+    }
+
+    /// The creator removes a member (by its room address). It may join again
+    /// with the password.
+    pub fn kick(&self, key: &str, name: &str, addr: &str) -> Result<(), RoomError> {
+        let kid = key_id(key);
+        let ln = lname(name.trim());
+        let addr: Ipv4Addr = addr.parse().map_err(|_| err("bad_request", "not a room address"))?;
+        let mut out = Outbox::default();
+        {
+            let mut st = self.lock();
+            Self::check_user(&st, &kid)?;
+            let i = Self::creator_of(&st, &kid, &ln)?;
+            let target = st.rooms[i].members.iter().find(|m| m.addr == addr).map(|m| m.key_id.clone());
+            let target = target.ok_or_else(|| err("not_member", "nobody in this room has this address"))?;
+            if target == kid {
+                return Err(err("bad_request", "you cannot remove yourself: leave the room or delete it"));
+            }
+            self.remove_member(&mut st, &mut out, &ln, &target, Some("you were removed from the room by its creator"));
+            st.save();
+        }
+        self.flush(out);
+        Ok(())
+    }
+
+    /// The creator deletes the room; everybody in it is told.
+    pub fn delete(&self, key: &str, name: &str) -> Result<(), RoomError> {
+        let kid = key_id(key);
+        let ln = lname(name.trim());
+        let mut out = Outbox::default();
+        {
+            let mut st = self.lock();
+            Self::check_user(&st, &kid)?;
+            Self::creator_of(&st, &kid, &ln)?;
+            self.drop_room(&mut st, &mut out, &ln, "the creator deleted this room");
+            st.save();
+        }
+        self.flush(out);
+        Ok(())
+    }
+
+    fn drop_room(&self, st: &mut HubState, out: &mut Outbox, ln: &str, why: &str) {
+        let Some(i) = st.find(ln) else { return };
+        let room = st.rooms.remove(i);
+        let ks: Vec<(String, String)> = st.live.keys().filter(|(r, _)| r == ln).cloned().collect();
+        for k in ks {
+            if let Some(live) = st.live.remove(&k) {
+                out.event(&live.target, &json!({ "ev": "ended", "room": room.name, "message": why }), true);
+            }
+        }
+        st.reindex();
+    }
+
+    // ── The owner ───────────────────────────────────────────────────────
+
+    /// Every room, hidden and users' included, for the CLI and the API.
+    pub fn snapshot(&self) -> Vec<RoomView> {
+        let st = self.lock();
+        let now = now_secs();
+        let mut rooms: Vec<&Room> = st.rooms.iter().collect();
+        rooms.sort_by_key(|r| (r.origin == Origin::User, r.lname()));
+        rooms
+            .into_iter()
+            .map(|r| RoomView {
+                name: r.name.clone(),
+                origin: if r.origin == Origin::Admin { "config" } else { "user" },
+                listed: r.listed,
+                has_password: r.password.is_some(),
+                creator: r.creator.as_ref().and_then(|c| r.member(c)).map(|m| m.name.clone()),
+                ports: r.filter.names(),
+                idle_hours: (r.origin == Origin::User && !r.members.iter().any(|m| st.online(r, &m.key_id))).then(|| now.saturating_sub(r.last_active) / 3600),
+                members: r
+                    .members
+                    .iter()
+                    .map(|m| MemberView { name: m.name.clone(), address: m.addr.to_string(), online: st.online(r, &m.key_id), entry: m.entry.clone() })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// The owner deletes a room made by a user (the owner's own rooms are in
+    /// the config).
+    pub fn admin_delete(&self, name: &str) -> Result<(), String> {
+        let ln = lname(name.trim());
+        let mut out = Outbox::default();
+        {
+            let mut st = self.lock();
+            let i = st.find(&ln).ok_or_else(|| format!("no room \"{name}\""))?;
+            if st.rooms[i].origin == Origin::Admin {
+                return Err(format!("\"{name}\" is a room of the config: remove it with `ostp rooms remove`"));
+            }
+            self.drop_room(&mut st, &mut out, &ln, "the owner of the server deleted this room");
+            st.save();
+        }
+        self.flush(out);
+        Ok(())
+    }
+
+    /// Deletes rooms of users with nobody connected for the TTL.
+    pub fn sweep(&self) -> usize {
+        self.sweep_at(now_secs())
+    }
+
+    fn sweep_at(&self, now: u64) -> usize {
+        let mut out = Outbox::default();
+        let n;
+        {
+            let mut st = self.lock();
+            let ttl = st.cfg.limits.idle_ttl_hours.saturating_mul(3600);
+            let stale: Vec<String> = st
+                .rooms
+                .iter()
+                .filter(|r| r.origin == Origin::User && !r.members.iter().any(|m| st.online(r, &m.key_id)) && now.saturating_sub(r.last_active) >= ttl)
+                .map(|r| r.lname())
+                .collect();
+            n = stale.len();
+            for ln in stale {
+                self.drop_room(&mut st, &mut out, &ln, "this room was idle too long");
+            }
+            if n > 0 {
+                st.save();
+            }
+            st.limiter.map.retain(|_, a| a.locked_until > now || now.saturating_sub(a.last) < 3600);
+        }
+        self.flush(out);
+        n
+    }
+
+    // ── Packets ─────────────────────────────────────────────────────────
+
+    /// An IP packet from the member whose room stream is `link`.
+    pub(crate) fn forward(&self, link: &RoomLink, packet: &[u8]) -> Verdict {
+        self.forward_at(&link.room, &link.key_id, link.token, packet, Instant::now())
+    }
+
+    fn forward_at(&self, ln: &str, kid: &str, token: u64, packet: &[u8], now: Instant) -> Verdict {
         let mut out = Outbox::default();
         let verdict = {
             let mut st = self.lock();
-            let table = st.table.clone();
-            if table.is_empty() || !table.subnet.contains(dst) {
-                return Verdict::NotRoom;
+            let limits = st.cfg.limits.clone();
+            if st.banned.contains(kid) {
+                return Verdict::Dropped("rooms are disabled for the sender's key");
             }
-            self.route_udp(&mut st, &table, key, from, dst, port, data, &mut out)
-        };
-        self.flush(out);
-        verdict
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn route_udp(&self, st: &mut HubState, table: &RoomTable, key: &str, from: StreamAt, dst: Ipv4Addr, port: u16, data: &[u8], out: &mut Outbox) -> Verdict {
-        let Some(&(ri, mi)) = table.by_addr.get(&dst) else {
-            return Verdict::Dropped("no member has this room address");
-        };
-        let room = &table.rooms[ri];
-        let Some(me) = room.member(key) else {
-            return Verdict::Dropped("the sender is not a member of that room");
-        };
-        let host = &room.members[mi];
-        if host.key == key {
-            return Verdict::Dropped("a member's datagram to its own room address");
-        }
-        if !room.lists(port) {
-            return Verdict::Dropped("the port is not listed for the room");
-        }
-        let flow = match st.live.get_mut(&(room.name.clone(), key.to_string())) {
-            None => return Verdict::Dropped("the sender has not joined the room"),
-            Some(sender) => match sender.flows.port_for(from, Instant::now()) {
-                Some(p) => p,
-                None => return Verdict::Dropped("too many flows from the sender"),
-            },
-        };
-        let Some(target) = st.live.get(&(room.name.clone(), host.key.clone())).map(|l| l.target.clone()) else {
-            return Verdict::Dropped("the target has not joined the room");
-        };
-        if target.pending.load(Ordering::Relaxed) >= MAX_PENDING {
-            return Verdict::Dropped("the target's queue is full");
-        }
-        out.push(&target, RelayMessage::RoomData { peer: me.addr, peer_port: flow, port, data: data.to_vec() });
-        Verdict::Delivered
-    }
-
-    /// The host `key` (joined as `token`) answers the flow `peer_port` of
-    /// `peer` from its `port`: back to that joiner's association as the
-    /// `UdpData` of the host's room address.
-    pub(crate) fn reply_from_host(&self, room: &str, key: &str, token: u64, peer: Ipv4Addr, peer_port: u16, port: u16, data: Vec<u8>) -> Verdict {
-        let mut out = Outbox::default();
-        let verdict = {
-            let st = self.lock();
-            let table = st.table.clone();
-            let Some((ri, r)) = table.room(room) else {
-                return Verdict::Dropped("the room is gone");
-            };
-            if st.live.get(&(room.to_string(), key.to_string())).map(|l| l.token) != Some(token) {
-                return Verdict::Dropped("the room stream is not the member's current one");
+            match st.live.get_mut(&(ln.to_string(), kid.to_string())) {
+                Some(l) if l.token == token => {
+                    if !l.bucket.allow(&limits, now, packet.len()) {
+                        return Verdict::Dropped("the sender is over its rate limit");
+                    }
+                }
+                _ => return Verdict::Dropped("the room stream is not the member's current one"),
             }
-            let Some(host) = r.member(key) else {
-                return Verdict::Dropped("the host is no longer a member");
+            let Some(i) = st.find(ln) else { return Verdict::Dropped("the room is gone") };
+            let room = &st.rooms[i];
+            let Some(me) = room.member(kid) else { return Verdict::Dropped("the sender is no longer a member") };
+            let dst = match check_packet(packet, me.addr, &st.subnet) {
+                Ok(d) => d,
+                Err(why) => return Verdict::Dropped(why),
             };
-            let Some(&(pri, pmi)) = table.by_addr.get(&peer) else {
-                return Verdict::Dropped("the peer is not in the room network");
-            };
-            if pri != ri {
-                return Verdict::Dropped("the peer is in another room");
+            let Some((dst_room, dst_kid)) = st.by_addr.get(&dst) else { return Verdict::Dropped("no member has this room address") };
+            if dst_room != ln {
+                return Verdict::Dropped("the destination is a member of another room");
             }
-            if !r.lists(port) {
-                return Verdict::Dropped("the port is not listed for the room");
+            if dst == me.addr {
+                return Verdict::Dropped("a packet to the sender's own address");
             }
-            let joiner = &r.members[pmi];
-            let Some(joiner_live) = st.live.get(&(room.to_string(), joiner.key.clone())) else {
-                return Verdict::Dropped("the peer has left the room");
-            };
-            let Some(at) = joiner_live.flows.stream_of(peer_port) else {
-                return Verdict::Dropped("no such flow (it expired)");
-            };
-            let to = Target { at, pending: joiner_live.target.pending.clone() };
-            if to.pending.load(Ordering::Relaxed) >= MAX_PENDING {
-                return Verdict::Dropped("the peer's queue is full");
+            if !room.filter.allows(packet) {
+                return Verdict::Dropped("the room's port filter does not pass it");
             }
-            out.push(&to, RelayMessage::UdpData(format!("{}:{port}", host.addr), data));
+            let Some(target) = st.live.get(&(ln.to_string(), dst_kid.clone())).map(|l| l.target.clone()) else {
+                return Verdict::Dropped("the destination has not joined the room");
+            };
+            if target.pending.load(Ordering::Relaxed) >= MAX_PENDING {
+                return Verdict::Dropped("the destination's queue is full");
+            }
+            out.push(&target, RelayMessage::RoomPacket(packet.to_vec()), false);
             Verdict::Delivered
         };
         self.flush(out);
         verdict
     }
-
-    /// Every room with who is joined, for the panel and the CLI.
-    pub fn snapshot(&self) -> Vec<RoomView> {
-        let st = self.lock();
-        st.table
-            .rooms
-            .iter()
-            .map(|r| RoomView {
-                name: r.name.clone(),
-                ports: r.port_names(),
-                members: r
-                    .members
-                    .iter()
-                    .map(|m| MemberView {
-                        name: m.name.clone(),
-                        address: m.addr.to_string(),
-                        online: st.live.contains_key(&(r.name.clone(), m.key.clone())),
-                    })
-                    .collect(),
-            })
-            .collect()
-    }
-}
-
-/// Queues for `to` what a member needs to know about its room: its address
-/// and the ports, then every other member and whether it is here.
-fn greet(out: &mut Outbox, st: &HubState, table: &RoomTable, room: &Room, me: &Member, to: &Target) {
-    out.push(to, RelayMessage::RoomJoined { addr: me.addr, prefix: table.subnet.prefix(), ports: room.port_names() });
-    for m in &room.members {
-        if m.key == me.key {
-            continue;
-        }
-        let online = st.live.contains_key(&(room.name.clone(), m.key.clone()));
-        out.push(to, RelayMessage::RoomPeer { addr: m.addr, online, name: m.name.clone() });
-    }
 }
 
 /// A room stream's tie to the hub: when the stream's state is dropped (the
-/// stream ended, or its session did) the member leaves the room.
+/// stream ended, or its session did) the member goes offline.
 pub(crate) struct RoomLink {
     hub: Arc<RoomHub>,
+    /// The room's name, lower case.
     pub room: String,
-    pub key: String,
+    pub key_id: String,
     pub token: u64,
 }
 
 impl RoomLink {
-    pub fn new(hub: Arc<RoomHub>, room: String, key: String, token: u64) -> Self {
-        Self { hub, room, key, token }
+    pub fn new(hub: Arc<RoomHub>, room: &str, key: &str, token: u64) -> Self {
+        Self { hub, room: lname(room.trim()), key_id: key_id(key), token }
     }
 }
 
 impl Drop for RoomLink {
     fn drop(&mut self) {
-        self.hub.leave(&self.room, &self.key, self.token);
+        self.hub.leave_live(&self.room, &self.key_id, self.token);
+    }
+}
+
+/// A room of a user as the state file has it, for `ostp rooms` (which runs
+/// without the server).
+#[derive(Debug, Clone)]
+pub struct StoredSummary {
+    pub name: String,
+    pub listed: bool,
+    pub members: usize,
+    pub idle_hours: u64,
+}
+
+/// The rooms of users in the state file `path`; empty when there is none.
+pub fn read_stored(path: &std::path::Path) -> Vec<StoredSummary> {
+    let Ok(bytes) = std::fs::read(path) else { return Vec::new() };
+    let Ok(state) = serde_json::from_slice::<StoredState>(&bytes) else { return Vec::new() };
+    let now = now_secs();
+    state
+        .rooms
+        .into_iter()
+        .map(|r| StoredSummary { name: r.name, listed: r.listed, members: r.members.len(), idle_hours: now.saturating_sub(r.last_active) / 3600 })
+        .collect()
+}
+
+/// Rooms of the CLI's requests file: one JSON object per line.
+#[derive(Debug, Deserialize)]
+pub struct AdminRequest {
+    pub op: String,
+    #[serde(default)]
+    pub room: String,
+}
+
+impl RoomHub {
+    /// Runs what the CLI left in `path` (deletions of rooms of users) and
+    /// empties it.
+    pub fn run_requests(&self, path: &std::path::Path) -> Vec<String> {
+        let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+        let _ = std::fs::remove_file(path);
+        let mut done = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str::<AdminRequest>(line) {
+                Ok(r) if r.op == "delete" => match self.admin_delete(&r.room) {
+                    Ok(()) => done.push(format!("deleted room {}", shown(&r.room))),
+                    Err(_) => done.push("a request named no room of a user".to_string()),
+                },
+                Ok(r) => done.push(format!("unknown request \"{}\"", r.op)),
+                Err(e) => done.push(format!("a request does not parse: {e}")),
+            }
+        }
+        done
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::sync::mpsc;
-
-    fn user(name: &str) -> UserMeta {
-        UserMeta { name: Some(name.to_string()), limit_bytes: None, max_devices: None, expires_at: None, sub_id: Some(format!("sub-{name}")) }
-    }
-
-    fn keys() -> HashMap<String, UserMeta> {
-        ["alice", "bob", "carol", "dave"].iter().map(|n| (format!("key-{n}"), user(n))).collect()
-    }
-
-    fn config() -> RoomsConfig {
-        RoomsConfig {
-            subnet: DEFAULT_SUBNET.into(),
-            list: vec![
-                RoomConfig { name: "factorio".into(), members: vec!["alice".into(), "bob".into()], ports: vec!["udp/34197".into()] },
-                // carol is in another room that lists the same port, dave in none.
-                RoomConfig { name: "other".into(), members: vec!["carol".into(), "alice".into()], ports: vec!["udp/27015".into()] },
-            ],
-        }
-    }
-
-    /// A hub whose "shards" are channels the test reads.
-    fn hub_with_shards(n: usize) -> (RoomHub, Vec<mpsc::UnboundedReceiver<Control>>) {
-        let hub = RoomHub::default();
-        let (txs, rxs): (Vec<_>, Vec<_>) = (0..n).map(|_| mpsc::unbounded_channel()).unzip();
-        hub.set_controls(txs);
-        hub.apply(&config(), &keys()).unwrap();
-        (hub, rxs)
-    }
-
-    fn at(shard: usize, session_id: u32, stream_id: u32) -> StreamAt {
-        StreamAt { shard, session_id, stream_id }
-    }
-
-    fn drain(rx: &mut mpsc::UnboundedReceiver<Control>) -> Vec<(u32, u32, RelayMessage)> {
-        let mut out = Vec::new();
-        while let Ok(c) = rx.try_recv() {
-            if let Control::Room(d) = c {
-                d.pending.fetch_sub(1, Ordering::Relaxed);
-                out.push((d.session_id, d.stream_id, d.msg));
-            }
-        }
-        out
-    }
-
-    fn addr_of(hub: &RoomHub, room: &str, name: &str) -> Ipv4Addr {
-        let view = hub.snapshot();
-        let r = view.iter().find(|r| r.name == room).unwrap();
-        r.members.iter().find(|m| m.name == name).unwrap().address.parse().unwrap()
-    }
-
-    #[test]
-    fn addresses_are_stable_distinct_and_inside_the_network() {
-        let (t1, w1) = RoomTable::build(&config(), &keys()).unwrap();
-        assert!(w1.is_empty());
-        let (t2, _) = RoomTable::build(&config(), &keys()).unwrap();
-        let subnet = Subnet::parse(DEFAULT_SUBNET).unwrap();
-        let mut seen = HashSet::new();
-        for (a, b) in t1.rooms.iter().zip(&t2.rooms) {
-            for (m1, m2) in a.members.iter().zip(&b.members) {
-                assert_eq!(m1.addr, m2.addr, "the same config gives the same addresses");
-                assert!(subnet.contains(m1.addr));
-                assert_ne!(m1.addr, Ipv4Addr::new(10, 88, 0, 0));
-                assert_ne!(m1.addr, Ipv4Addr::new(10, 88, 255, 255));
-                assert!(seen.insert(m1.addr), "{} is given twice", m1.addr);
-            }
-        }
-        // Another room being added does not move the first one's addresses.
-        let mut more = config();
-        more.list.push(RoomConfig { name: "zzz".into(), members: vec!["dave".into()], ports: vec!["udp/1".into()] });
-        let (t3, _) = RoomTable::build(&more, &keys()).unwrap();
-        assert_eq!(t1.rooms[0].members[0].addr, t3.rooms[0].members[0].addr);
-    }
-
-    #[test]
-    fn members_resolve_by_name_or_sub_id_and_unknown_ones_are_reported() {
-        let mut cfg = config();
-        cfg.list[0].members = vec!["alice".into(), "sub-bob".into(), "nobody".into(), "sub-alice".into()];
-        let (t, warnings) = RoomTable::build(&cfg, &keys()).unwrap();
-        let names: Vec<&str> = t.rooms[0].members.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(names, ["alice", "bob"], "alice once, though listed by name and sub_id");
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("nobody"));
-        // The sub_id (a secret URL token) is never what the others see.
-        assert!(!t.rooms[0].members.iter().any(|m| m.name.contains("sub-")));
-        // Two users with one name: skipped, not guessed.
-        let mut ambiguous = keys();
-        ambiguous.insert("key-alice2".into(), user("alice"));
-        let (t, warnings) = RoomTable::build(&config(), &ambiguous).unwrap();
-        assert!(t.rooms[0].members.iter().all(|m| m.name != "alice"));
-        assert!(warnings.iter().any(|w| w.contains("more than one user")));
-    }
-
-    #[test]
-    fn the_section_is_checked() {
-        assert!(RoomsConfig::default().validate().is_ok());
-        assert!(config().validate().is_ok());
-        let bad = |f: &dyn Fn(&mut RoomsConfig)| {
-            let mut c = config();
-            f(&mut c);
-            c.validate().unwrap_err()
-        };
-        assert!(bad(&|c| c.subnet = "8.8.8.0/24".into()).contains("private"));
-        assert!(bad(&|c| c.subnet = "10.0.0.0/8".into()).contains("10.1.0.1"));
-        assert!(bad(&|c| c.subnet = "10.88.0.0/30".into()).contains("prefix"));
-        assert!(bad(&|c| c.list[0].ports = vec!["tcp/80".into()]).contains("only UDP"));
-        assert!(bad(&|c| c.list[0].ports = vec!["udp/0".into()]).contains("1 to 65535"));
-        assert!(bad(&|c| c.list[0].ports = vec![]).contains("no ports"));
-        assert!(bad(&|c| c.list[1].name = "factorio".into()).contains("twice"));
-        assert!(bad(&|c| c.list[0].name = "a b".into()).contains("room name"));
-        assert!(bad(&|c| c.list[0].members.push("alice".into())).contains("twice"));
-        // Absent or null: no rooms.
-        assert!(RoomsConfig::from_value(None).unwrap().list.is_empty());
-        assert!(RoomsConfig::from_value(Some(&serde_json::Value::Null)).unwrap().list.is_empty());
-        let v = serde_json::json!({ "list": [{ "name": "x", "ports": ["udp/5"] }] });
-        let c = RoomsConfig::from_value(Some(&v)).unwrap();
-        assert_eq!(c.subnet, DEFAULT_SUBNET);
-        assert_eq!(c.list[0].members.len(), 0);
-    }
-
-    #[test]
-    fn editing_helpers_refuse_what_does_not_fit() {
-        let mut c = RoomsConfig::default();
-        c.add_room("lan", vec!["udp/1".into()], vec![]).unwrap();
-        assert!(c.add_room("lan", vec![], vec![]).is_err());
-        c.add_member("lan", "alice").unwrap();
-        assert!(c.add_member("lan", "alice").is_err());
-        assert!(c.add_member("nope", "alice").is_err());
-        c.set_ports("lan", vec!["udp/2".into()]).unwrap();
-        c.remove_member("lan", "alice").unwrap();
-        assert!(c.remove_member("lan", "alice").is_err());
-        c.remove_room("lan").unwrap();
-        assert!(c.remove_room("lan").is_err());
-    }
-
-    #[test]
-    fn a_server_without_rooms_refuses_to_join_and_says_so() {
-        let hub = RoomHub::default();
-        assert!(!hub.is_enabled());
-        assert_eq!(hub.closed_network(), None);
-        let err = hub.join("factorio", "key-alice", at(0, 1, 1)).unwrap_err();
-        assert_eq!(err, "this server has no rooms");
-        // And the network is nobody's: a datagram there is handled as before.
-        assert_eq!(hub.deliver_udp("key-alice", at(0, 1, 3), Ipv4Addr::new(10, 88, 1, 1), 34197, b"x"), Verdict::NotRoom);
-    }
-
-    #[test]
-    fn only_members_join_and_they_are_told_about_the_room() {
-        let (hub, mut rx) = hub_with_shards(2);
-        assert!(hub.join("factorio", "key-carol", at(0, 9, 1)).is_err(), "not a member");
-        assert!(hub.join("nope", "key-alice", at(0, 9, 1)).is_err(), "no such room");
-        assert_eq!(
-            hub.join("factorio", "key-carol", at(0, 9, 1)).unwrap_err(),
-            hub.join("nope", "key-alice", at(0, 9, 1)).unwrap_err().replace("nope", "factorio"),
-            "a room that exists and one that does not look the same to an outsider"
-        );
-        assert!(drain(&mut rx[0]).is_empty() && drain(&mut rx[1]).is_empty());
-
-        hub.join("factorio", "key-alice", at(0, 1, 1)).unwrap();
-        let hello = drain(&mut rx[0]);
-        assert_eq!(hello.len(), 2);
-        match &hello[0] {
-            (1, 1, RelayMessage::RoomJoined { addr, prefix: 16, ports }) => {
-                assert_eq!(*addr, addr_of(&hub, "factorio", "alice"));
-                assert_eq!(ports, &["udp/34197".to_string()]);
-            }
-            other => panic!("expected the room's address first, got {other:?}"),
-        }
-        assert!(matches!(&hello[1], (1, 1, RelayMessage::RoomPeer { online: false, name, .. }) if name == "bob"));
-
-        // bob joins from the other shard: he is told alice is here, alice that bob came.
-        hub.join("factorio", "key-bob", at(1, 2, 1)).unwrap();
-        let bob = drain(&mut rx[1]);
-        assert!(matches!(&bob[1], (2, 1, RelayMessage::RoomPeer { online: true, name, .. }) if name == "alice"));
-        let alice = drain(&mut rx[0]);
-        assert!(matches!(&alice[..], [(1, 1, RelayMessage::RoomPeer { online: true, name, .. })] if name == "bob"));
-
-        // He leaves: alice is told.
-        let token = hub.state.lock().unwrap().live[&("factorio".to_string(), "key-bob".to_string())].token;
-        hub.leave("factorio", "key-bob", token);
-        let alice = drain(&mut rx[0]);
-        assert!(matches!(&alice[..], [(1, 1, RelayMessage::RoomPeer { online: false, name, .. })] if name == "bob"));
-        // A stale token (he had joined again) changes nothing.
-        hub.leave("factorio", "key-alice", token + 100);
-        assert!(hub.snapshot()[0].members.iter().any(|m| m.name == "alice" && m.online));
-    }
-
-    #[test]
-    fn a_datagram_crosses_shards_and_the_answer_finds_its_way_back() {
-        let (hub, mut rx) = hub_with_shards(2);
-        let alice = addr_of(&hub, "factorio", "alice");
-        let bob = addr_of(&hub, "factorio", "bob");
-        // bob hosts from shard 1; alice joins from shard 0 and her game's
-        // association is stream 3 of session 11, on shard 0.
-        let bob_token = hub.join("factorio", "key-bob", at(1, 2, 1)).unwrap();
-        hub.join("factorio", "key-alice", at(0, 1, 1)).unwrap();
-        drain(&mut rx[0]);
-        drain(&mut rx[1]);
-
-        let v = hub.deliver_udp("key-alice", at(0, 11, 3), bob, 34197, b"hello host");
-        assert_eq!(v, Verdict::Delivered);
-        let got = drain(&mut rx[1]);
-        let (flow, ..) = match &got[..] {
-            [(2, 1, RelayMessage::RoomData { peer, peer_port, port: 34197, data })] => {
-                assert_eq!(*peer, alice, "the host sees the sender's room address");
-                assert_eq!(data, b"hello host");
-                (*peer_port, ())
-            }
-            other => panic!("the host should get the datagram on its room stream: {other:?}"),
-        };
-        assert!(FLOW_PORTS.contains(&flow));
-        assert!(drain(&mut rx[0]).is_empty(), "nothing went to the sender's shard");
-
-        // The same association is the same flow; another one is another flow.
-        assert_eq!(hub.deliver_udp("key-alice", at(0, 11, 3), bob, 34197, b"again"), Verdict::Delivered);
-        assert!(matches!(&drain(&mut rx[1])[..], [(_, _, RelayMessage::RoomData { peer_port, .. })] if *peer_port == flow));
-        assert_eq!(hub.deliver_udp("key-alice", at(0, 11, 5), bob, 34197, b"second socket"), Verdict::Delivered);
-        assert!(matches!(&drain(&mut rx[1])[..], [(_, _, RelayMessage::RoomData { peer_port, .. })] if *peer_port != flow));
-
-        // The host answers; it reaches the association on shard 0 as UdpData from the host's room address.
-        let v = hub.reply_from_host("factorio", "key-bob", bob_token, alice, flow, 34197, b"world state".to_vec());
-        assert_eq!(v, Verdict::Delivered);
-        match &drain(&mut rx[0])[..] {
-            [(11, 3, RelayMessage::UdpData(from, data))] => {
-                assert_eq!(from, &format!("{bob}:34197"));
-                assert_eq!(data, b"world state");
-            }
-            other => panic!("the answer should reach the joiner's association: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn what_is_not_allowed_is_dropped_and_never_goes_anywhere() {
-        let (hub, mut rx) = hub_with_shards(2);
-        let alice = addr_of(&hub, "factorio", "alice");
-        let bob = addr_of(&hub, "factorio", "bob");
-        let carol = addr_of(&hub, "other", "carol");
-        let bob_token = hub.join("factorio", "key-bob", at(1, 2, 1)).unwrap();
-        hub.join("factorio", "key-alice", at(0, 1, 1)).unwrap();
-        hub.join("other", "key-carol", at(1, 4, 1)).unwrap();
-        for r in rx.iter_mut() {
-            drain(r);
-        }
-        let flow_stream = at(0, 11, 3);
-        let dropped = |hub: &RoomHub, key: &str, dst: Ipv4Addr, port: u16| {
-            matches!(hub.deliver_udp(key, flow_stream, dst, port, b"x"), Verdict::Dropped(_))
-        };
-
-        // A port that is not listed.
-        assert!(dropped(&hub, "key-alice", bob, 34198));
-        assert!(dropped(&hub, "key-alice", bob, 27015), "listed for the other room only");
-        // Someone who is no member of the target's room, even a member of another room.
-        assert!(dropped(&hub, "key-dave", bob, 34197), "not in any room");
-        assert!(dropped(&hub, "key-carol", bob, 34197), "in another room only");
-        // A member who has not joined that room (alice is in "other" too, but never joined it).
-        assert!(dropped(&hub, "key-alice", carol, 27015));
-        // Inside the room network, but nobody's address: never NotRoom, so never forwarded.
-        for ip in [Ipv4Addr::new(10, 88, 0, 1), Ipv4Addr::new(10, 88, 200, 200), Ipv4Addr::new(10, 88, 255, 255)] {
-            if ip != alice && ip != bob && ip != carol {
-                assert!(dropped(&hub, "key-alice", ip, 34197), "{ip} is in the room network and must not go out");
-            }
-        }
-        // To itself.
-        assert!(dropped(&hub, "key-alice", alice, 34197));
-        // A host that has left.
-        let t = hub.state.lock().unwrap().live[&("factorio".to_string(), "key-bob".to_string())].token;
-        hub.leave("factorio", "key-bob", t);
-        drain(&mut rx[0]);
-        assert!(dropped(&hub, "key-alice", bob, 34197), "the host left");
-        // Nothing of all this reached a shard.
-        assert!(drain(&mut rx[0]).is_empty() && drain(&mut rx[1]).is_empty());
-        // Outside the room network: not ours.
-        assert_eq!(hub.deliver_udp("key-alice", flow_stream, Ipv4Addr::new(8, 8, 8, 8), 53, b"x"), Verdict::NotRoom);
-        assert_eq!(hub.deliver_udp("key-alice", flow_stream, Ipv4Addr::new(10, 89, 0, 1), 53, b"x"), Verdict::NotRoom);
-
-        // A reply naming a flow that does not exist, a peer of another room, or from a stale stream.
-        let bob_token2 = hub.join("factorio", "key-bob", at(1, 2, 1)).unwrap();
-        drain(&mut rx[0]);
-        drain(&mut rx[1]);
-        assert!(matches!(hub.reply_from_host("factorio", "key-bob", bob_token2, alice, 55555, 34197, vec![1]), Verdict::Dropped(_)));
-        assert!(matches!(hub.reply_from_host("factorio", "key-bob", bob_token2, carol, 55555, 34197, vec![1]), Verdict::Dropped(_)));
-        assert!(matches!(hub.reply_from_host("factorio", "key-bob", bob_token, alice, 55555, 34197, vec![1]), Verdict::Dropped(_)), "an old stream's token");
-        assert_eq!(hub.deliver_udp("key-alice", flow_stream, bob, 34197, b"x"), Verdict::Delivered);
-        let flow = match &drain(&mut rx[1])[..] {
-            [(_, _, RelayMessage::RoomData { peer_port, .. })] => *peer_port,
-            other => panic!("{other:?}"),
-        };
-        assert!(matches!(hub.reply_from_host("factorio", "key-bob", bob_token2, alice, flow, 1234, vec![1]), Verdict::Dropped(_)), "a port that is not listed");
-        assert!(drain(&mut rx[0]).is_empty());
-    }
-
-    #[test]
-    fn a_full_shard_queue_drops_instead_of_piling_up() {
-        let (hub, mut rx) = hub_with_shards(2);
-        let bob = addr_of(&hub, "factorio", "bob");
-        hub.join("factorio", "key-bob", at(1, 2, 1)).unwrap();
-        hub.join("factorio", "key-alice", at(0, 1, 1)).unwrap();
-        drain(&mut rx[0]);
-        drain(&mut rx[1]);
-        let mut delivered = 0;
-        for _ in 0..MAX_PENDING * 2 {
-            if hub.deliver_udp("key-alice", at(0, 11, 3), bob, 34197, b"x") == Verdict::Delivered {
-                delivered += 1;
-            }
-        }
-        assert_eq!(delivered, MAX_PENDING, "the shard that does not take them gets no more than the queue holds");
-        drain(&mut rx[1]);
-        assert_eq!(hub.deliver_udp("key-alice", at(0, 11, 3), bob, 34197, b"x"), Verdict::Delivered, "room again once the shard caught up");
-    }
-
-    #[test]
-    fn a_reload_removes_members_and_tells_the_rest() {
-        let (hub, mut rx) = hub_with_shards(2);
-        hub.join("factorio", "key-bob", at(1, 2, 1)).unwrap();
-        hub.join("factorio", "key-alice", at(0, 1, 1)).unwrap();
-        drain(&mut rx[0]);
-        drain(&mut rx[1]);
-        let mut cfg = config();
-        cfg.list[0].members = vec!["alice".into()];
-        hub.apply(&cfg, &keys()).unwrap();
-        let bob = drain(&mut rx[1]);
-        assert!(matches!(&bob[..], [(2, 1, RelayMessage::Error(m))] if m.contains("no longer a member")), "{bob:?}");
-        let alice = drain(&mut rx[0]);
-        assert!(alice.iter().any(|(_, _, m)| matches!(m, RelayMessage::RoomPeer { online: false, name, .. } if name == "bob")));
-        assert!(alice.iter().any(|(_, _, m)| matches!(m, RelayMessage::RoomJoined { .. })));
-        // A section that does not parse leaves the rooms as they were.
-        let before = hub.snapshot().len();
-        assert!(hub.apply_section(Some(&serde_json::json!({ "subnet": "1.2.3.0/24" })), &keys()).is_err());
-        assert_eq!(hub.snapshot().len(), before);
-        // No section: no rooms, and the network is nobody's again.
-        hub.apply_section(None, &keys()).unwrap();
-        assert!(!hub.is_enabled());
-        assert!(matches!(&drain(&mut rx[0])[..], [(1, 1, RelayMessage::Error(_))]));
-    }
-
-    #[test]
-    fn a_link_leaves_the_room_when_dropped() {
-        let (hub, mut rx) = hub_with_shards(1);
-        let hub = Arc::new(hub);
-        hub.join("factorio", "key-alice", at(0, 1, 1)).unwrap();
-        let token = hub.join("factorio", "key-bob", at(0, 2, 1)).unwrap();
-        drain(&mut rx[0]);
-        let link = RoomLink::new(hub.clone(), "factorio".into(), "key-bob".into(), token);
-        assert!(hub.snapshot()[0].members.iter().all(|m| m.online));
-        drop(link);
-        assert!(hub.snapshot()[0].members.iter().any(|m| m.name == "bob" && !m.online));
-        assert!(matches!(&drain(&mut rx[0])[..], [(1, 1, RelayMessage::RoomPeer { online: false, .. })]));
-    }
-
-    #[test]
-    fn flows_reuse_ports_per_stream_and_make_room_when_full() {
-        let mut flows = Flows::default();
-        let now = Instant::now();
-        let a = flows.port_for(at(0, 1, 1), now).unwrap();
-        assert_eq!(flows.port_for(at(0, 1, 1), now), Some(a));
-        assert_eq!(flows.stream_of(a), Some(at(0, 1, 1)));
-        for i in 0..MAX_FLOWS as u32 - 1 {
-            assert!(flows.port_for(at(0, 2, i), now).is_some());
-        }
-        assert_eq!(flows.port_for(at(0, 3, 0), now), None, "full of busy flows");
-        let later = now + FLOW_IDLE + Duration::from_secs(1);
-        let fresh = flows.port_for(at(0, 3, 0), later).unwrap();
-        assert!(flows.stream_of(fresh).is_some());
-        assert_eq!(flows.stream_of(a), None, "an idle flow is let go");
-    }
-}
+mod tests;

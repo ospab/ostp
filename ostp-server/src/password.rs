@@ -37,9 +37,20 @@ fn pbkdf2(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
 
 /// The string to store in `api.password_hash`.
 pub fn hash(password: &str) -> String {
+    hash_with(password, ITERATIONS)
+}
+
+/// The same with a chosen cost (`rooms.limits.password_iterations`; `verify`
+/// reads the cost from the stored string).
+pub fn hash_with(password: &str, iterations: u32) -> String {
     let salt: [u8; 16] = rand::random();
-    let key = pbkdf2(password.as_bytes(), &salt, ITERATIONS);
-    format!("{PREFIX}${ITERATIONS}${}${}", hex::encode(salt), hex::encode(key))
+    let key = pbkdf2(password.as_bytes(), &salt, iterations);
+    format!("{PREFIX}${iterations}${}${}", hex::encode(salt), hex::encode(key))
+}
+
+/// Whether `stored` is a hash this module wrote (not a bare digest).
+pub fn is_hash(stored: &str) -> bool {
+    stored.starts_with(PREFIX) && stored.split('$').count() == 4
 }
 
 /// A bare SHA-256 digest from before 0.4.7.

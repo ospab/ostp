@@ -417,7 +417,7 @@ fn read_secret(prompt: &str) -> Result<String> {
     Ok(buf.trim_end_matches(['\r', '\n']).to_string())
 }
 
-fn read_new_password() -> Result<String> {
+pub(crate) fn read_new_password() -> Result<String> {
     let first = read_secret("New password: ")?;
     if first.chars().count() < 8 {
         bail!("the password must be at least 8 characters");

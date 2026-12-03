@@ -104,6 +104,21 @@ pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool 
     }
 }
 
+/// `ip addr replace <addr>/<prefix> dev ostp_tun`.
+pub(crate) fn add_address(addr: std::net::Ipv4Addr, prefix: u8) -> bool {
+    match ip(&["addr", "replace", &format!("{addr}/{prefix}"), "dev", "ostp_tun"]) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("could not give the tunnel the room address: {e}");
+            false
+        }
+    }
+}
+
+pub(crate) fn remove_address(addr: std::net::Ipv4Addr, prefix: u8) {
+    let _ = Command::new("ip").args(["addr", "del", &format!("{addr}/{prefix}"), "dev", "ostp_tun"]).output();
+}
+
 pub(crate) fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
     let (net, prefix) = crate::network_of(std::net::IpAddr::V4(net), prefix);
     let _ = Command::new("ip").args(["route", "del", &format!("{net}/{prefix}"), "dev", "ostp_tun"]).output();

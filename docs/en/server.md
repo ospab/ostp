@@ -397,44 +397,55 @@ Clients need nothing new: in TUN mode and with the system proxy, `http://search.
 
 ---
 
-## Rooms: a private UDP network between users
+## Rooms: a private network between users
 
-Two friends play a game that has no server of its own (Factorio, UDP 34197): one hosts it on their computer, the other joins. A room does what a virtual LAN program does, with what OSTP already has: both are connected to this server, it gives each of them an address in a private network (`10.88.0.0/16` by default), and a datagram the joiner sends to the host's address is passed on, inside the two tunnels, to the game on the host's computer.
+Friends play a game that has no server of its own (one hosts it on their computer, the others join), or hold a LAN party. A room does what a virtual LAN program does, with what OSTP already has: every member is connected to this server, it gives each one an address in a private network (`10.88.0.0/16` by default), and an IP packet a member sends to another member's address is passed on, inside the two tunnels, to that member. Whole packets: TCP, UDP, ICMP, whatever the programs speak.
 
-**Off unless you create a room.** Nothing runs, nothing opens a port (everything rides in the existing sessions), and a client joins only when its user asks (`rooms` in its config or `ostp connect --room`).
+**Off unless you create a room or let users.** Nothing runs, nothing opens a port (everything rides in the existing sessions), and a client joins only when its user asks (the Rooms page of an app, `ostp connect --room`).
 
 ```bash
-ostp rooms add factorio --port udp/34197 --member alice --member bob   # a running server picks it up within 5 s
-ostp rooms                                                            # who gets which address
+ostp rooms add factorio --member alice --member bob      # a room of yours; a running server picks it up within 5 s
+ostp rooms users on                                       # or: any client with a key may make rooms
+ostp rooms                                                # all rooms, hidden ones and users' too
 ```
 
-or write the [`rooms`](server-config.md#rooms) section by hand. Members are users of `access_keys` by `name` (or `sub_id`).
+or write the [`rooms`](server-config.md#rooms) section by hand. Members of your rooms are users of `access_keys` by `name` (or `sub_id`).
 
-How a game goes:
+How it goes:
 
-1. Alice and Bob connect with `--room factorio` (TUN mode, or a program that sends UDP through the SOCKS5 proxy). Each is told its room address, the room's ports and the other members; the client prints them.
-2. Alice starts the game as usual (Factorio: Multiplayer, Host new game) on her own computer. Nothing is configured in the game or the router.
-3. Bob connects in the game to **Alice's room address** (shown in his client's output, e.g. `10.88.41.7`; Factorio uses 34197 by default).
+1. Alice and Bob connect in **TUN mode** (proxy mode cannot carry whole packets: the join is refused with a message). Each joins the room from the app's Rooms page, with a display name; each is told its room address and sees the others by display name. While joined, the TUN interface carries that address and the room network has a route into the tunnel; both go when the room is left or the connection ends.
+2. Alice starts the game as usual and tells Bob her room address. Bob connects to it, in the game or with anything else (`ping`, `ssh`, a browser). Nothing is configured in the game or the router.
 
-What the server does with Bob's datagram: it sees a target in the room network, which never goes to the internet (not even with `local_access`: the network is closed to every other way out of the server while rooms exist). It checks that Bob and the target are members of the same room, that both have joined, and that the port is listed for the room; then it hands the datagram to Alice's client, from Bob's room address. Alice's client sends it to `127.0.0.1:34197` from a socket of its own for that remote flow, so the game sees one peer per socket of Bob's program, as on a LAN, and what the game answers goes back the same way, to Bob's program as from Alice's room address and the game's port. Anything else is dropped (debug log level): a sender who is not in the room, a target that has not joined, a port that is not listed, an address in the room network that nobody has. Members of different shards of the server (the packet loops, one per core) reach each other: the delivery goes through the shard's control queue.
+What the server does with a packet. The sender's client takes it out of its TUN (its destination is in the room network) and sends it whole as a `RoomPacket` datagram on its room stream. The server passes it on only if all of these hold: the sender has joined; the source address is exactly the sender's room address (no spoofing); the destination is a member of the same room that has joined; it is IPv4 unicast (broadcast and multicast are dropped); it is at most 1400 bytes; the sender is within its rate limit; it passes the room's port filter (off by default). Everything else is dropped (shown in the log at debug level). The room network never leaves the server for the internet, `local_access` or not. The packet goes to the member's shard through its control queue, so members served by different packet loops reach each other, and the member's client writes it into its TUN. Room traffic is ordinary tunnel traffic: it counts towards both keys' traffic limits and shows in their statistics, and a key that expires, is removed or is over its limit leaves the room with its session.
 
-Room traffic is ordinary tunnel traffic: it counts towards both members' traffic limits and shows in their statistics, and a room member's key that expires, is removed or is over its limit leaves the room with its session.
+**Rooms made by users** (`user_rooms: true`). Over the tunnel only (never in the subscription or any page anyone can fetch): the apps learn from the server's info that rooms are available and offer the Rooms page. A client with a valid key may:
 
-Limits of this version: **UDP only** (a game that needs TCP between players is not covered); the host's game must listen on `127.0.0.1` too (a game bound to one LAN address only is not reachable); no broadcast and no LAN discovery, so joiners connect by the host's room address instead of finding the game in a list; the host cannot start a conversation with a joiner (a joiner reaches the host and gets answers); the host's client closes the socket of a remote flow after 60 seconds without traffic, so the next datagram of that flow is a new peer for the game; a joiner has at most 256 flows (UDP sockets of its programs) toward rooms at once.
+- make a room: a name (1 to 32 letters, digits, spaces, `-`, `_`; unique, not case sensitive), a password (at least 8 characters) and "listed" (in everyone's list) or hidden (joined by its exact name);
+- list the rooms: the listed ones and the ones it is in, each with its name, member count, whether it has a password and whether it is in it; never a key, a `sub_id` or a member's user name;
+- join with the password (a member is let back in without it), and leave;
+- as the creator: change the password, remove a member (who may join again with the password), delete the room.
 
-The API (the same token or panel sign-in as for users) manages them without touching the file by hand; every change is written to `config.json` and applied at once:
+A member is shown to the others by the **display name** it picked (1 to 24 characters, the same charset, unique in the room), never by the key's user name; a join without a valid display name is refused. A client is in one room at a time.
+
+Safety limits (all in [`rooms.limits`](server-config.md#rooms)): the password is stored only as a salted PBKDF2 hash (the panel's), never logged, never sent back; wrong joins are limited to 5 a minute per key and per room name, then a lockout of 60 seconds that doubles with every repeat (an hour at most); the answer is the same whether a hidden room does not exist or the password is wrong; 3 rooms per key, 16 members per room, 100 rooms on the server; 2000 packets and 4 MiB per second per member; a room of a user with nobody connected for 24 hours is deleted. The rooms, their members' display names and addresses and the password hashes are kept in `rooms.json` next to the config and survive a restart. In `strict` log mode no room name and no member name is logged.
+
+**You, the owner.** `ostp rooms` lists every room including hidden ones and users', deletes any room, turns `user_rooms` on and off (off removes users' rooms after telling their members) and bans users (`ostp rooms ban USER`: that key can do nothing with rooms, the app does not show the button, and a member is taken out on the next reload). The API (the same token or panel sign-in as for users) does the same without touching the file by hand; every change is written to `config.json` and applied at once:
 
 | Request | What it does |
 |---|---|
-| `GET /rooms` | The section as written, and who is in each room now (name, address, joined). |
-| `PUT /rooms` | Replaces the whole section (`{subnet, list}`). |
-| `POST /rooms` | Adds a room: `{name, ports, members}`. |
-| `DELETE /rooms/{name}` | Removes a room. |
+| `GET /rooms` | The section as written, and every room now: owner's or user's, hidden ones too, members (display name, address, online), password yes/no, listed. |
+| `PUT /rooms` | Replaces the whole section. |
+| `POST /rooms` | Adds a room of the owner: `{name, ports, members, password, listed}` (the password in clear; it is stored hashed). |
+| `DELETE /rooms/{name}` | Removes a room of the owner. |
 | `POST /rooms/{name}/members` | `{member}`: adds a member. |
 | `DELETE /rooms/{name}/members/{member}` | Removes a member. |
-| `PUT /rooms/{name}/ports` | `{ports}`: replaces the ports. |
+| `PUT /rooms/{name}/ports` | `{ports}`: replaces the port filter. |
+| `POST /room-admin/user-rooms` | `{enabled}`: lets users make rooms, or removes their rooms. |
+| `DELETE /room-admin/user-room/{name}` | Deletes a room a user made; its members are told. |
+| `POST /room-admin/ban` | `{user}`: bans a user from rooms. |
+| `DELETE /room-admin/ban/{user}` | Lifts the ban. |
 
-On the wire (v6 peers from alpha.6 skip frames they do not know, and a client announces the feature only when the user asked for a room): `Features` bit 4 (`FEATURE_ROOMS`); `RoomJoin` (16, client to server, a stream of its own), `RoomJoined` (17), `RoomPeer` (18), `RoomData` (19, a datagram in v6). A server that predates rooms does not announce the bit, and the client says so; a server without rooms answers the join with an `Error`, "this server has no rooms". The apps do not show rooms yet.
+On the wire (v6 peers from alpha.6 skip frames they do not know; rooms need a v6 session, a v5 one is told so): `Features` bit 4 (`FEATURE_ROOMS`), announced by every client and answered only by a server that has rooms; `RoomRequest` (16, client to server, JSON: `list`, `join`, `create`, `leave`, `passwd`, `kick`, `delete`; `join` and `create` open a stream of their own, the room stream), `RoomEvent` (17, server to client, JSON in pieces that fit a datagram: `joined`, `peer`, `ended`, `list`, `result`), `RoomPacket` (18, an IP packet, an unsequenced datagram in v6). Whether rooms are available to a key is in the server info (`rooms.available`, `rooms.user_rooms`), asked inside the tunnel with `InfoRequest`.
 
 ---
 

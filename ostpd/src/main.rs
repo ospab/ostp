@@ -41,6 +41,11 @@ enum GuiCmd {
     /// Ask the connected server for its information again (sent inside the
     /// tunnel); the answer goes to the GUI as `server_info`.
     Info { token: String },
+    /// A request of the Rooms page (`ostp_client::rooms::RoomRequest` as JSON,
+    /// with its `op`); the answer goes to the GUI as `roomsreply` with this `id`.
+    Rooms { token: String, id: u64, req: serde_json::Value },
+    /// The display name the user chose for rooms.
+    Roomnick { token: String, nick: String },
 }
 
 #[derive(Serialize)]
@@ -54,6 +59,11 @@ enum HelperMsg {
     /// The connected server's information as JSON, when it arrives or changes.
     #[serde(rename = "server_info")]
     ServerInfo { json: String },
+    /// The rooms of this tunnel as JSON (`ostp_client::rooms::status`), when
+    /// they change.
+    Rooms { json: String },
+    /// The answer to `GuiCmd::Rooms` number `id`, as JSON.
+    Roomsreply { id: u64, json: String },
 }
 
 struct TunnelState {
@@ -270,6 +280,7 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                 tokio::spawn(async move {
                     let mut last_state = 99u8;
                     let mut last_info: Option<String> = None;
+                    let mut last_rooms: Option<String> = None;
                     loop {
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
@@ -285,7 +296,25 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                         let rtt = metrics_tick.rtt_ms.load(Ordering::Relaxed);
                         let queue = metrics_tick.queue_ms.load(Ordering::Relaxed);
 
+                        // What the server said about itself and the rooms of this
+                        // tunnel go to the GUI when they change.
+                        let info = ostp_client::app::server_info();
+                        let rooms_now = ostp_client::rooms::status_json().to_string();
                         let mut w = writer_tick.lock().await;
+                        if info != last_info {
+                            last_info = info.clone();
+                            if let Some(json) = info {
+                                let json = serde_json::to_string(&HelperMsg::ServerInfo { json }).unwrap_or_default();
+                                if w.write_all(format!("{}
+", json).as_bytes()).await.is_err() { break; }
+                            }
+                        }
+                        if last_rooms.as_deref() != Some(rooms_now.as_str()) {
+                            let json = serde_json::to_string(&HelperMsg::Rooms { json: rooms_now.clone() }).unwrap_or_default();
+                            last_rooms = Some(rooms_now);
+                            if w.write_all(format!("{}
+", json).as_bytes()).await.is_err() { break; }
+                        }
                         if cs != last_state {
                             last_state = cs;
                             let json = serde_json::to_string(&HelperMsg::Status { value: cs }).unwrap_or_default();
@@ -344,6 +373,30 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                     continue;
                 }
                 ostp_client::app::request_server_info();
+            }
+            GuiCmd::Rooms { token, id, req } => {
+                if token != expected_token {
+                    send_msg(HelperMsg::Error { message: "Invalid authorization token".to_string() });
+                    continue;
+                }
+                // The answer may take a while (a password is checked slowly on
+                // purpose): off the command loop.
+                let send = send_msg.clone();
+                tokio::spawn(async move {
+                    let reply = tokio::task::spawn_blocking(move || ostp_client::rooms::call_json(&req, Duration::from_secs(20)))
+                        .await
+                        .unwrap_or(serde_json::Value::Null);
+                    send(HelperMsg::Roomsreply { id, json: reply.to_string() });
+                });
+            }
+            GuiCmd::Roomnick { token, nick } => {
+                if token != expected_token {
+                    send_msg(HelperMsg::Error { message: "Invalid authorization token".to_string() });
+                    continue;
+                }
+                if let Err(e) = ostp_client::rooms::set_nick(&nick) {
+                    log_to_file(&format!("Display name not set: {e}"));
+                }
             }
         }
     }
