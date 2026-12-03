@@ -28,7 +28,9 @@ use tokio::time::timeout;
 
 const ALICE: &str = "rooms-e2e-key-alice";
 const BOB: &str = "rooms-e2e-key-bob";
+const CAROL: &str = "rooms-e2e-key-carol";
 const EVE: &str = "rooms-e2e-key-eve";
+const MALLORY: &str = "rooms-e2e-key-mallory";
 const STREAM: u32 = 5;
 
 fn free_port() -> u16 {
@@ -47,11 +49,12 @@ struct Server {
     pk: Option<[u8; 32]>,
 }
 
-/// A server with the keys alice, bob and eve. `rooms`: the `rooms` section of
+/// A server with the keys alice, bob, carol, eve and mallory (one client each:
+/// two sessions of one key from one address are not what is tested here). `rooms`: the `rooms` section of
 /// its config file (none: a server without rooms, and no file at all).
 async fn start_server(v6: bool, rooms: Option<serde_json::Value>) -> Server {
     let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let users = [(ALICE, "alice"), (BOB, "bob"), (EVE, "eve")];
+    let users = [(ALICE, "alice"), (BOB, "bob"), (CAROL, "carol"), (EVE, "eve"), (MALLORY, "mallory")];
     let config_path = rooms.map(|rooms| {
         let dir = std::env::temp_dir().join(format!("ostp-rooms-e2e-{}-{}", std::process::id(), rand::random::<u32>()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -223,7 +226,7 @@ async fn start_game() -> (u16, mpsc::UnboundedReceiver<Vec<u8>>) {
 }
 
 fn factorio(port: u16) -> serde_json::Value {
-    serde_json::json!({ "list": [{ "name": "factorio", "members": ["alice", "bob"], "ports": [format!("udp/{port}")] }] })
+    serde_json::json!({ "list": [{ "name": "factorio", "members": ["alice", "bob", "carol"], "ports": [format!("udp/{port}")] }] })
 }
 
 async fn a_joiner_reaches_the_host_and_the_answer_comes_back(v6: bool) {
@@ -273,21 +276,21 @@ async fn strangers_unlisted_ports_and_clients_that_never_joined_get_nothing_thro
     let h = host.wait_room("the host joined", |r| r.joined && r.address.is_some()).await;
     let host_addr = h.address.unwrap();
 
-    // eve is no member of the room: her join is refused, in words.
-    let eve_joining = Client::start(&server, EVE, &["factorio"]).await;
-    let r = eve_joining.wait_room("eve is refused", |r| r.error.is_some()).await;
+    // mallory is no member of the room: his join is refused, in words.
+    let mallory = Client::start(&server, MALLORY, &["factorio"]).await;
+    let r = mallory.wait_room("mallory is refused", |r| r.error.is_some()).await;
     assert!(!r.joined);
     assert!(r.error.unwrap().contains("no room \"factorio\""), "the reason is the server's");
-    assert!(eve_joining.log_text().contains("Room \"factorio\": the server refused"), "{}", eve_joining.log_text());
+    assert!(mallory.log_text().contains("Room \"factorio\": the server refused"), "{}", mallory.log_text());
 
     // Without a join, eve's datagram to the host's room address goes nowhere. So does
-    // one from a member that did not join (bob asked for no room).
+    // one from a member that did not join (carol is listed but asked for no room).
     let mut eve = Client::start(&server, EVE, &[]).await;
     eve.associate().await;
     eve.shout(&format!("{host_addr}:{port}"), b"let me in").await;
-    let mut bob_silent = Client::start(&server, BOB, &[]).await;
-    bob_silent.associate().await;
-    bob_silent.shout(&format!("{host_addr}:{port}"), b"never joined").await;
+    let mut carol = Client::start(&server, CAROL, &[]).await;
+    carol.associate().await;
+    carol.shout(&format!("{host_addr}:{port}"), b"never joined").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(game.try_recv().is_err(), "a stranger's or a non-joined member's datagram reached the game");
 
