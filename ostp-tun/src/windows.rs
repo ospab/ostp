@@ -34,6 +34,39 @@ struct BypassRoutes {
 
 static ROUTES: std::sync::Mutex<Option<BypassRoutes>> = std::sync::Mutex::new(None);
 
+/// The TUN adapter's interface index while the tunnel is up (0: none).
+static TUN_IF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The tunnel's own address as the next hop of routes into it.
+const TUN_GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 1, 0, 1);
+
+/// A route for `net`/`prefix` through the TUN, ahead of anything less specific.
+pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool {
+    let idx = TUN_IF.load(std::sync::atomic::Ordering::Relaxed);
+    if idx == 0 {
+        return false;
+    }
+    let dest = windows_route::sys::network_of(net, prefix);
+    let mask = windows_route::sys::prefix_mask(prefix);
+    match windows_route::sys::add_ipv4_route(dest, mask, TUN_GATEWAY, idx, 1) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("could not route {dest}/{prefix} into the tunnel: {e}");
+            false
+        }
+    }
+}
+
+pub(crate) fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
+    let idx = TUN_IF.load(std::sync::atomic::Ordering::Relaxed);
+    if idx == 0 {
+        return;
+    }
+    let dest = windows_route::sys::network_of(net, prefix);
+    let mask = windows_route::sys::prefix_mask(prefix);
+    let _ = windows_route::sys::delete_ipv4_route(dest, mask, TUN_GATEWAY, idx);
+}
+
 pub(crate) fn refresh_bypass_routes() -> bool {
     let Some((gw, if_index)) = windows_route::sys::get_default_ipv4_route() else { return false };
     let Ok(mut routes) = ROUTES.lock() else { return false };
@@ -67,6 +100,7 @@ impl Drop for WindowsRouteGuard {
             tracing::info!("Removed {} bypass routes.", r.added.len());
         }
         crate::set_physical_if(None, None);
+        TUN_IF.store(0, std::sync::atomic::Ordering::Relaxed);
 
         // Synchronous on purpose: a detached thread could still be running when the
         // tunnel is started again in the same process (GUI restart) and would then
@@ -229,6 +263,7 @@ pub async fn create(opts: OstpTunOptions) -> Result<OstpTunInterface> {
     let Some(idx) = tun_index else {
         return Err(anyhow!("cannot find the ostp_tun interface index: traffic would not be captured"));
     };
+    TUN_IF.store(idx, std::sync::atomic::Ordering::Relaxed);
     windows_route::sys::add_ipv4_route(
         std::net::Ipv4Addr::new(0, 0, 0, 0),
         std::net::Ipv4Addr::new(0, 0, 0, 0),

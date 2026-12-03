@@ -31,6 +31,11 @@ pub struct ClientConfig {
     /// Off unless the owner turns it on.
     #[serde(default)]
     pub send_hwid: bool,
+    /// Rooms this client joins once connected (`rooms` of the config file,
+    /// `--room` of `ostp connect`). Empty unless the user asked: a client
+    /// never joins a room by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rooms: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gui: Option<serde_json::Value>,
 }
@@ -292,6 +297,7 @@ impl Default for ClientConfig {
             tun_stack: "system".to_string(),
             kill_switch: false,
             send_hwid: false,
+            rooms: Vec::new(),
             gui: None,
         }
     }
@@ -381,6 +387,7 @@ impl ClientFileConfig {
                 .unwrap_or_else(default_tun_stack),
             kill_switch: tun.and_then(|t| t.kill_switch).unwrap_or(false),
             send_hwid: self.send_hwid.unwrap_or(false),
+            rooms: self.rooms.clone().unwrap_or_default(),
             gui: self.gui.clone(),
         }
     }
@@ -516,6 +523,11 @@ pub struct ServerConfig {
     /// CLI reads it as `ostp_warp::WarpConfig`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warp: Option<serde_json::Value>,
+    /// rooms: private UDP networks between chosen users (a game hosted on one
+    /// member's computer). Untyped like `overnet`; the CLI reads it as
+    /// `ostp_server::rooms::RoomsConfig`. Absent: no rooms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rooms: Option<serde_json::Value>,
     /// Clients may reach this server's own services (beyond the panel and
     /// DNS) and private networks, e.g. a home LAN behind a router running
     /// OSTP. Off: only the internet. Cloud metadata stays closed either way.
@@ -849,6 +861,9 @@ pub struct ClientFileConfig {
     /// Send a device ID when fetching a subscription; absent means off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send_hwid: Option<bool>,
+    /// Rooms to join once connected, by name: `["factorio"]`. Absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rooms: Option<Vec<String>>,
     pub gui: Option<serde_json::Value>,
 }
 
@@ -1070,6 +1085,7 @@ mod tests {
         assert_eq!(rt.tun_stack, "system");
         assert!(!rt.kill_switch && !rt.multiplex.enabled);
         assert!(!rt.send_hwid, "the device ID is opt-in");
+        assert!(rt.rooms.is_empty(), "no room is joined unless the config names one");
         assert_eq!(rt.multiplex.sessions, 1);
         assert_eq!(rt.transport.mode, "udp");
     }
@@ -1192,6 +1208,20 @@ mod tests {
         let back: ClientConfig = serde_json::from_value(v).unwrap();
         assert_eq!(back.transport.mode, "uot");
         assert!(back.transport.tls);
+    }
+
+    #[test]
+    fn rooms_are_joined_only_when_the_config_names_them() {
+        let rt = client_file(r#"{"mode":"client","server":"s:1","access_key":"k","rooms":["factorio","lan"]}"#).to_runtime();
+        assert_eq!(rt.rooms, ["factorio", "lan"]);
+        // The runtime config an app passes along keeps them, and omits the key when there are none.
+        let v = serde_json::to_value(&rt).unwrap();
+        assert_eq!(v["rooms"][0], "factorio");
+        let none = serde_json::to_value(client_file(r#"{"mode":"client","server":"s:1","access_key":"k"}"#).to_runtime()).unwrap();
+        assert!(none.get("rooms").is_none());
+        // A server config may carry the section; it is kept untyped.
+        load(r#"{"mode":"server","listen":"0.0.0.0:50000","access_keys":["k"],"rooms":{"list":[{"name":"x","ports":["udp/1"]}]}}"#)
+            .expect("a server config with rooms must load");
     }
 
     /// The minimal client and server shapes the template emits must also load,

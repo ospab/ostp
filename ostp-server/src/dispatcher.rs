@@ -1187,6 +1187,16 @@ impl Dispatcher {
         }
     }
 
+    /// The access key a session was opened with.
+    pub fn session_key(&self, session_id: u32) -> Option<String> {
+        self.peer_machines.get(&session_id).map(|ps| ps.access_key.clone())
+    }
+
+    /// Which shard this dispatcher is.
+    pub fn shard_index(&self) -> usize {
+        self.shard
+    }
+
     /// Whether the session speaks protocol v6 (false for an unknown one).
     pub fn is_v6(&self, session_id: u32) -> bool {
         self.peer_machines.get(&session_id).is_some_and(|ps| ps.machine.is_v6())
@@ -1848,6 +1858,7 @@ mod roaming_tests {
                 cancel_tx,
                 is_dns: false,
                 window: None,
+                room: None,
             },
         );
         crate::relay::reset_stream(SID, 3, &mut remotes, &mut dispatcher, &ui_tx);

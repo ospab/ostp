@@ -29,6 +29,8 @@ pub struct Router {
     /// Names clients were given for addresses, so `domain_suffix` rules
     /// match traffic sent to an address (see `ip_names`).
     pub ip_names: Arc<crate::ip_names::IpNames>,
+    /// The rooms (see `rooms`); none unless the owner configured some.
+    pub rooms: Arc<crate::rooms::RoomHub>,
 }
 
 /// Whether an IPv6 socket can be made and routed to a public address. A UDP
@@ -60,6 +62,7 @@ impl Router {
             debug,
             info: Arc::new(crate::server_info::ServerInfoState::default()),
             ip_names: Arc::new(crate::ip_names::IpNames::default()),
+            rooms: Arc::new(crate::rooms::RoomHub::default()),
         }
     }
 
@@ -87,7 +90,7 @@ impl Router {
         let mut loopback_ports = vec![53];
         loopback_ports.extend(panel_port);
         loopback_ports.extend(self.dns_tcp.get().map(|a| a.port()));
-        TargetPolicy { local_access, loopback_ports }
+        TargetPolicy { local_access, loopback_ports, closed_networks: self.rooms.closed_network().into_iter().collect() }
     }
 
     pub fn overnet(&self) -> Arc<Overnet> {

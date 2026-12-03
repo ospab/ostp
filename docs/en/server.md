@@ -397,6 +397,47 @@ Clients need nothing new: in TUN mode and with the system proxy, `http://search.
 
 ---
 
+## Rooms: a private UDP network between users
+
+Two friends play a game that has no server of its own (Factorio, UDP 34197): one hosts it on their computer, the other joins. A room does what a virtual LAN program does, with what OSTP already has: both are connected to this server, it gives each of them an address in a private network (`10.88.0.0/16` by default), and a datagram the joiner sends to the host's address is passed on, inside the two tunnels, to the game on the host's computer.
+
+**Off unless you create a room.** Nothing runs, nothing opens a port (everything rides in the existing sessions), and a client joins only when its user asks (`rooms` in its config or `ostp connect --room`).
+
+```bash
+ostp rooms add factorio --port udp/34197 --member alice --member bob   # a running server picks it up within 5 s
+ostp rooms                                                            # who gets which address
+```
+
+or write the [`rooms`](server-config.md#rooms) section by hand. Members are users of `access_keys` by `name` (or `sub_id`).
+
+How a game goes:
+
+1. Alice and Bob connect with `--room factorio` (TUN mode, or a program that sends UDP through the SOCKS5 proxy). Each is told its room address, the room's ports and the other members; the client prints them.
+2. Alice starts the game as usual (Factorio: Multiplayer, Host new game) on her own computer. Nothing is configured in the game or the router.
+3. Bob connects in the game to **Alice's room address** (shown in his client's output, e.g. `10.88.41.7`; Factorio uses 34197 by default).
+
+What the server does with Bob's datagram: it sees a target in the room network, which never goes to the internet (not even with `local_access`: the network is closed to every other way out of the server while rooms exist). It checks that Bob and the target are members of the same room, that both have joined, and that the port is listed for the room; then it hands the datagram to Alice's client, from Bob's room address. Alice's client sends it to `127.0.0.1:34197` from a socket of its own for that remote flow, so the game sees one peer per socket of Bob's program, as on a LAN, and what the game answers goes back the same way, to Bob's program as from Alice's room address and the game's port. Anything else is dropped (debug log level): a sender who is not in the room, a target that has not joined, a port that is not listed, an address in the room network that nobody has. Members of different shards of the server (the packet loops, one per core) reach each other: the delivery goes through the shard's control queue.
+
+Room traffic is ordinary tunnel traffic: it counts towards both members' traffic limits and shows in their statistics, and a room member's key that expires, is removed or is over its limit leaves the room with its session.
+
+Limits of this version: **UDP only** (a game that needs TCP between players is not covered); the host's game must listen on `127.0.0.1` too (a game bound to one LAN address only is not reachable); no broadcast and no LAN discovery, so joiners connect by the host's room address instead of finding the game in a list; the host cannot start a conversation with a joiner (a joiner reaches the host and gets answers); the host's client closes the socket of a remote flow after 60 seconds without traffic, so the next datagram of that flow is a new peer for the game; a joiner has at most 256 flows (UDP sockets of its programs) toward rooms at once.
+
+The API (the same token or panel sign-in as for users) manages them without touching the file by hand; every change is written to `config.json` and applied at once:
+
+| Request | What it does |
+|---|---|
+| `GET /rooms` | The section as written, and who is in each room now (name, address, joined). |
+| `PUT /rooms` | Replaces the whole section (`{subnet, list}`). |
+| `POST /rooms` | Adds a room: `{name, ports, members}`. |
+| `DELETE /rooms/{name}` | Removes a room. |
+| `POST /rooms/{name}/members` | `{member}`: adds a member. |
+| `DELETE /rooms/{name}/members/{member}` | Removes a member. |
+| `PUT /rooms/{name}/ports` | `{ports}`: replaces the ports. |
+
+On the wire (v6 peers from alpha.6 skip frames they do not know, and a client announces the feature only when the user asked for a room): `Features` bit 4 (`FEATURE_ROOMS`); `RoomJoin` (16, client to server, a stream of its own), `RoomJoined` (17), `RoomPeer` (18), `RoomData` (19, a datagram in v6). A server that predates rooms does not announce the bit, and the client says so; a server without rooms answers the join with an `Error`, "this server has no rooms". The apps do not show rooms yet.
+
+---
+
 ## Relay node
 
 `"mode": "relay"` runs a node that forwards everything to one fixed OSTP server (`upstream_tcp` for UoT/TCP, `upstream_udp` for UDP): `Client -> Relay -> Server`. The relay holds no keys and makes no decisions; the target server authenticates every session end to end and drops what fails. Put disposable relay addresses in front of one server without trusting the relays with traffic. A relay keeps at most 4,096 UDP sessions and drops idle ones. Setup: `ostp init relay` or `ostp setup` (Linux, option 4). `upstream_api_url`, `upstream_api_token` and `sync_interval_secs` from older relay configs are ignored; `ostp migrate` removes them.

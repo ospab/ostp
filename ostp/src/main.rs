@@ -9,6 +9,7 @@ mod sub_cmd;
 mod panel_cmd;
 mod dns_cmd;
 mod overnet_cmd;
+mod rooms_cmd;
 mod warp_cmd;
 mod key_cmd;
 mod log_cmd;
@@ -82,6 +83,10 @@ enum Commands {
     /// Connect using a share link (ostp://ACCESS_KEY@HOST:PORT)
     Connect {
         url: String,
+        /// Join a room of the server once connected (repeat for more): a private UDP network with
+        /// the other members, e.g. to play a game one of you hosts. Never joined unless asked.
+        #[arg(long = "room", value_name = "NAME")]
+        rooms: Vec<String>,
     },
     /// Uninstall OSTP: stop service, remove the binary (the configuration stays unless --purge)
     Uninstall {
@@ -134,6 +139,11 @@ enum Commands {
     Overnet {
         #[command(subcommand)]
         action: overnet_cmd::OvernetAction,
+    },
+    /// Rooms: private UDP networks between chosen users, e.g. a game one of them hosts; none unless created (server only)
+    Rooms {
+        #[command(subcommand)]
+        action: Option<rooms_cmd::RoomsAction>,
     },
     /// Cloudflare WARP as this server's exit: register, enable, status, test (server only)
     Warp {
@@ -214,6 +224,8 @@ struct LegacyArgs {
     proxy_env_clear: bool,
     migrate: bool,
     migrate_dry_run: bool,
+    /// `--room` of `connect`.
+    rooms: Vec<String>,
 }
 
 /// TUN and mux questions for a link given to `ostp connect` or `ostp import`.
@@ -292,6 +304,7 @@ fn parse_ostp_link(link: &str) -> Result<ClientConfig> {
         exclude: None,
         mux: None,
         send_hwid: None,
+        rooms: None,
         gui: None,
     })
 }
@@ -1349,6 +1362,7 @@ async fn run_app() -> Result<()> {
         proxy_env_clear: false,
         migrate: false,
         migrate_dry_run: false,
+        rooms: Vec::new(),
     };
 
     if let Some(cmd) = raw_args.command {
@@ -1383,7 +1397,7 @@ async fn run_app() -> Result<()> {
             Commands::Links { view: Some(_), all } => return cmd_links_qr(&args.config, all),
             Commands::Links { view: None, .. } => { args.links = true; }
             Commands::Check => { args.check = true; }
-            Commands::Connect { url } => { args.url = Some(url); }
+            Commands::Connect { url, rooms } => { args.url = Some(url); args.rooms = rooms; }
             Commands::Uninstall { yes, purge } => return cmd_uninstall(&args.config, yes, purge),
             Commands::Update { branch, version } => { args.update = true; args.update_branch = branch; args.target_version = version; }
             Commands::Import { url } => { args.import = Some(url); }
@@ -1396,6 +1410,7 @@ async fn run_app() -> Result<()> {
             Commands::Manage { json, action } => manage_cmd::run(action, &args.config, manage_cmd::wants_json(json)),
             Commands::Dns { action } => return dns_cmd::run(action, &args.config).await,
             Commands::Overnet { action } => return overnet_cmd::run(action, &args.config),
+            Commands::Rooms { action } => return rooms_cmd::run(action, &args.config),
             Commands::Warp { action } => return warp_cmd::run(action, &args.config).await,
             Commands::Key { action } => return key_cmd::run(action, &args.config),
             Commands::Start => return service_cmd::run(service_cmd::Action::Start),
@@ -1539,6 +1554,9 @@ async fn run_app() -> Result<()> {
         let mut client_cfg = parse_ostp_link(&url)
             .map_err(|e| anyhow!("Share Link Error: {e}"))?;
         prompt_client_options(&mut client_cfg);
+        if !args.rooms.is_empty() {
+            client_cfg.rooms = Some(args.rooms.clone());
+        }
 
         return run_client_directly(client_cfg).await;
     }
@@ -1599,10 +1617,20 @@ async fn run_app() -> Result<()> {
                             println!("  overnet: disabled (.ov sites for clients: ostp overnet install, then ostp overnet enable)");
                         }
                         warp_cmd::print_check_line(s.warp.clone())?;
+                        let rooms = ostp_server::rooms::RoomsConfig::from_value(s.rooms.as_ref())
+                            .map_err(|e| anyhow!("Invalid 'rooms' section: {e}"))?;
+                        if rooms.list.is_empty() {
+                            println!("  Rooms: none (private networks between users: ostp rooms add)");
+                        } else {
+                            println!("  Rooms: {} ({}) - details: ostp rooms", rooms.list.len(), rooms.subnet);
+                        }
                     }
                     AppMode::Client(c) => {
                         println!("{} Config OK: client mode", "[ostp]".green().bold());
                         println!("  Server: {}", c.server.cyan());
+                        if let Some(rooms) = c.rooms.as_ref().filter(|r| !r.is_empty()) {
+                            println!("  Rooms joined once connected: {}", rooms.join(", "));
+                        }
                         println!("  Key: {}...", &c.access_key[..8.min(c.access_key.len())].yellow());
                     }
                     AppMode::Relay(r) => {
@@ -1963,6 +1991,8 @@ async fn run_app() -> Result<()> {
                 .map(serde_json::from_value)
                 .transpose()
                 .map_err(|e| anyhow!("Invalid 'overnet' section in server config: {e}"))?;
+            ostp_server::rooms::RoomsConfig::from_value(server_cfg.rooms.as_ref())
+                .map_err(|e| anyhow!("Invalid 'rooms' section in server config: {e}"))?;
             let warp_cfg: Option<ostp_server::warp::WarpConfig> = server_cfg
                 .warp
                 .map(serde_json::from_value)

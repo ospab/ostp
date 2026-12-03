@@ -351,6 +351,34 @@ Cloudflare WARP as the server's exit: OSTP runs a WireGuard client to Cloudflare
 | `listen` | string (ip:port, loopback only) | `"127.0.0.1:40000"` | Local SOCKS5 without a password; loopback only; fixed port. |
 | `endpoint` | string | `""` | `host:port` of Cloudflare's endpoint replacing the one registration gave; empty = registered one. |
 
+## rooms
+
+Private UDP networks between chosen users of this server: two friends, a game that one of them hosts on their own computer. Off unless a room is listed: without the section the server has no rooms and treats the room network like any other address. Nothing opens a port; everything rides inside the existing tunnels. The section is re-read with the config every 5 seconds (hot reload) and `ostp check` validates it. How it works: [server.md](server.md#rooms-a-private-udp-network-between-users); `ostp rooms` edits it.
+
+| Field | Type | Default | What it does and when to change it |
+|---|---|---|---|
+| `subnet` | string | `"10.88.0.0/16"` | The room network, `a.b.c.d/p`, p from 8 to 24, inside a private range (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10) and not containing 10.1.0.1 (the server's own address in the tunnel). Every member gets one address in it. While rooms exist, no client connection can leave this server for an address in it, `local_access` or not. Change it only when it collides with a network your members use. |
+| `list` | array of rooms | `[]` | The rooms. Empty or absent: no rooms. |
+
+A room:
+
+| Field | Type | Default | What it does and when to change it |
+|---|---|---|---|
+| `name` | string | required | 1 to 64 letters, digits, `-`, `_`, `.`; unique. What a client gives to join (`rooms` in its config, `--room`). |
+| `members` | array of strings | `[]` | Who may join: the `name` or the `sub_id` of a user in `access_keys`. An entry that matches no user, or more than one, is skipped with a warning in the log. Others see a member by its user name (never the `sub_id`). |
+| `ports` | array of strings | required, at least one | What may pass between members, as `udp/34197`; at most 16. `tcp/...` is refused: this version carries UDP only. A datagram to any other port is dropped. |
+
+```jsonc
+"rooms": {
+  "subnet": "10.88.0.0/16",
+  "list": [
+    { "name": "factorio", "members": ["alice", "bob"], "ports": ["udp/34197"] }
+  ]
+}
+```
+
+A member's address is a hash of the room's name and the entry as written, so it stays the same across restarts and when other rooms or members change (two entries that land on the same address are told apart by name order: the later one takes the next free address).
+
 ## protocol
 
 Wire protocol. `protocol.server_key` read at start; a change takes a restart. Absent section: v5 only, as in 0.4.x. `ostp check` validates `server_key`. `ostp key server`, `ostp key server new`, `ostp key legacy` edit it; `ostp key status` prints `pk`. Never logged; `Debug` hides it.
@@ -378,7 +406,8 @@ Operator info for clients, inside the tunnel only (`ServerInfo`), never reachabl
 The server re-reads `config.json` every 5 seconds. Only if `mode` is `"server"` and the JSON parses, it re-applies:
 
 - `access_keys` (all fields; keys removed from the file stop working; traffic counters of removed keys are dropped; limits updated);
-- `server_info`.
+- `server_info`;
+- `rooms` (members who are no longer listed are told and leave their room, the others see the change).
 
 Everything else — `listen`, `bind_ip`, `debug`/`log`, `outbound`, `api`, `fallback`, `tls`, `subscription`, `dns`, `overnet`, `warp`, `local_access`, `protocol`, `domain`, `config_version` — is read at start; change it and restart. The CLI `ostp manage ...` and `ostp panel` commands edit the file under a lock and write it atomically; `access_keys` changes take effect within 5 seconds on a running server, everything else needs `ostp restart`.
 

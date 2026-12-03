@@ -33,6 +33,7 @@ pub mod dns;
 pub mod router;
 pub mod ip_names;
 pub mod overnet;
+pub mod rooms;
 pub mod warp;
 pub mod password;
 pub mod target_policy;
@@ -129,6 +130,9 @@ pub(crate) struct RemoteState {
     pub is_dns: bool,
     /// Flow control toward the client (see `send_gate::StreamWindow`).
     pub window: Option<Arc<send_gate::StreamWindow>>,
+    /// A room stream (see `rooms`): the member leaves the room when this state
+    /// is dropped, with the stream or its session.
+    pub room: Option<rooms::RoomLink>,
 }
 
 // ── Public API ───────────────────────────────────────────────────────────────
@@ -273,6 +277,16 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
     }
     let info_reload = info_state.clone();
 
+    // The rooms: read now, and again with every reload of the config.
+    let rooms_hub = Arc::new(rooms::RoomHub::default());
+    if let Some(path) = &config_path {
+        if let Ok(cfg) = config_io::parse_config(path) {
+            let keys = shared_keys.read().unwrap_or_else(|e| e.into_inner()).clone();
+            apply_rooms(&rooms_hub, cfg.get("rooms"), &keys);
+        }
+    }
+    let rooms_reload = rooms_hub.clone();
+
     // Background config hot-reloader for access keys
     let shared_keys_clone = shared_keys.clone();
     let user_stats_clone = shared.user_stats_ref();
@@ -316,6 +330,8 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
                                     access_keys: Vec<ostp_core::access_keys::AccessKeyEntry>,
                                     #[serde(default)]
                                     server_info: Option<serde_json::Value>,
+                                    #[serde(default)]
+                                    rooms: Option<serde_json::Value>,
                                 }
                                 
                                 let mut stripped = json_comments::StripComments::new(content.as_bytes());
@@ -377,6 +393,8 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
                                             }
                                             
                                             tracing::info!("Hot-reloaded {} access keys from {:?}", keys_lock.len(), path_to_watch);
+                                            // Rooms resolve their members against the users, so they follow.
+                                            apply_rooms(&rooms_reload, cfg.rooms.as_ref(), &new_keys);
                                         }
                                     }
                                     Err(e) => {
@@ -405,6 +423,7 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
     let router = {
         let mut r = router::Router::new(outbound.clone(), bind_ip, dns_server.clone(), debug);
         r.info = info_state.clone();
+        r.rooms = rooms_hub.clone();
         std::sync::Arc::new(r)
     };
     {
@@ -743,6 +762,7 @@ async fn run_server_loop(
         control_rxs.push(rx);
     }
     shared.set_controls(control_txs.clone());
+    router.rooms.set_controls(control_txs.clone());
     let inbound = shards::Inbound::new(shared.routes.clone(), data_txs);
 
     // A recv task for each socket, handing each datagram to its shard.
@@ -1020,6 +1040,16 @@ impl Shard {
             shards::Control::Datagram { peer, packet, sid } => self.datagram(packet, peer, Some(sid)).await,
             shards::Control::Drop { sid, token, reason } => self.dispatcher.drop_if(sid, token, reason),
             shards::Control::Shutdown(reason) => return Some(reason),
+            shards::Control::Room(delivery) => {
+                delivery.pending.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                // The stream may have ended since the hub looked.
+                if self.remotes.contains_key(&(delivery.session_id, delivery.stream_id)) {
+                    let _ = relay::send_relay_to_stream(
+                        delivery.session_id, delivery.stream_id, delivery.msg,
+                        &mut self.dispatcher, &self.socket, &self.ui_event_tx, &self.tcp_map,
+                    ).await;
+                }
+            }
         }
         None
     }
@@ -1097,7 +1127,7 @@ impl Shard {
                         shards::Control::Adopt(adopted) => shard.dispatcher.adopt(*adopted),
                         shards::Control::Datagram { peer, packet, sid } => { let _ = shard.dispatcher.on_datagram_for(peer, packet, Some(sid)); }
                         shards::Control::Drop { sid, token, reason } => shard.dispatcher.drop_if(sid, token, reason),
-                        shards::Control::Shutdown(_) => {}
+                        shards::Control::Shutdown(_) | shards::Control::Room(_) => {}
                     },
                 }
             }
@@ -1192,7 +1222,7 @@ impl Shard {
                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut writer_task).await;
                 });
                 let v6 = dispatcher.is_v6(session_id);
-                self.remotes.insert((session_id, stream_id), RemoteState { data_tx: Some(data_tx), halves: Default::default(), queued, udp_tx: None, cancel_tx, is_dns: false, window });
+                self.remotes.insert((session_id, stream_id), RemoteState { data_tx: Some(data_tx), halves: Default::default(), queued, udp_tx: None, cancel_tx, is_dns: false, window, room: None });
                 let _ = relay::send_relay_to_stream(session_id, stream_id, RelayMessage::ConnectOk, dispatcher, socket, ui_event_tx, tcp_map).await;
                 if flow_control && !v6 {
                     // v5, client's upload on this stream: its first window. It
@@ -1305,6 +1335,25 @@ fn final_stats(stats: &Arc<RwLock<HashMap<String, Arc<dispatcher::UserStats>>>>,
                 expires_at: None,
             })
             .collect(),
+    }
+}
+
+/// Applies the `rooms` section of the config to the hub and says what changed
+/// in the log. A section that is wrong is reported and leaves the rooms as
+/// they were: a typo in the file must not close a running game.
+fn apply_rooms(hub: &rooms::RoomHub, section: Option<&serde_json::Value>, keys: &HashMap<String, api::UserMeta>) {
+    let was = hub.is_enabled();
+    match hub.apply_section(section, keys) {
+        Ok(warnings) => {
+            for w in warnings {
+                tracing::warn!("rooms: {w}");
+            }
+            let rooms = hub.snapshot();
+            if !rooms.is_empty() || was {
+                tracing::info!("rooms: {} room(s) configured", rooms.len());
+            }
+        }
+        Err(e) => tracing::error!("rooms: not applied: {e}"),
     }
 }
 
@@ -1507,10 +1556,10 @@ async fn handle_udp_packet(
                 }
             }
             // v6 datagrams (UDP): not ordered with the streams, only UdpData
-            // is allowed on them.
+            // and the datagrams of a room are allowed on them.
             for (session_id, stream_id, payload) in datagrams {
                 match RelayMessage::decode(&payload) {
-                    Ok(msg @ RelayMessage::UdpData(..)) => {
+                    Ok(msg @ (RelayMessage::UdpData(..) | RelayMessage::RoomData { .. })) => {
                         if let Err(e) = relay::handle_message(
                             peer_addr, session_id, stream_id, msg, dispatcher, socket, remotes, ui_event_tx,
                             udp_reply_tx.clone(), connect_tx.clone(), router.clone(), tcp_map, session_backpressure,
@@ -1519,7 +1568,7 @@ async fn handle_udp_packet(
                         }
                     }
                     _ => {
-                        let _ = ui_event_tx.send(UiEvent::Log(format!("Datagram of stream [{session_id}:{stream_id}] is not UDP data, dropped")));
+                        let _ = ui_event_tx.send(UiEvent::Log(format!("Datagram of stream [{session_id}:{stream_id}] is not UDP or room data, dropped")));
                     }
                 }
             }

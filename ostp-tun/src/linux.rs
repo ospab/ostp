@@ -91,6 +91,24 @@ pub(crate) fn refresh_bypass_routes() -> bool {
     true
 }
 
+/// A route for `net`/`prefix` through the TUN, ahead of anything less specific.
+pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool {
+    let (net, prefix) = crate::network_of(std::net::IpAddr::V4(net), prefix);
+    let route = format!("{net}/{prefix}");
+    match ip(&["route", "replace", &route, "dev", "ostp_tun", "metric", TUN_DEFAULT_METRIC]) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("could not route {route} into the tunnel: {e}");
+            false
+        }
+    }
+}
+
+pub(crate) fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
+    let (net, prefix) = crate::network_of(std::net::IpAddr::V4(net), prefix);
+    let _ = Command::new("ip").args(["route", "del", &format!("{net}/{prefix}"), "dev", "ostp_tun"]).output();
+}
+
 impl Drop for LinuxRouteGuard {
     fn drop(&mut self) {
         let _ = Command::new("ip").args(["route", "del", "default", "dev", "ostp_tun"]).output();

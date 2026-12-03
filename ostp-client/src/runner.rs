@@ -536,6 +536,7 @@ fn is_essential_log(text: &str) -> bool {
         || text.starts_with("TURN relay allocated")
         || text.starts_with("TURN allocation failed")
         || text.starts_with("Allocating TURN relay")
+        || text.starts_with("Room \"")
         || text.starts_with("Connection failed:")
         || text.starts_with("Connection lost")
         || text.starts_with("Protocol tick fatal error")

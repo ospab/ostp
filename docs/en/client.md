@@ -83,6 +83,26 @@ The apps and `ostp` show two numbers. The RTT is the path's own round trip, meas
 
 After each connection, if the server says it supports it, the client asks for the server's information (operator, server, the user's key: usage, limit, expiry, device limit). It travels only inside the tunnel. `ostp_client::app::server_info()` returns the latest JSON and `request_server_info()` asks again; the apps show it in the information window (see [integrations.md](integrations.md#server-info-and-key-expiry)). A key that has expired is closed by the server with reason 6, and the client says so.
 
+## Rooms
+
+A room is a private UDP network between chosen users of one server: a game that one of them hosts on their own computer, and friends who join. The server owner creates the room and lists who may join ([server.md](server.md#rooms-a-private-udp-network-between-users)). The client joins only when you ask: `"rooms": ["factorio"]` in the config, or `ostp connect LINK --room factorio` (repeat for more). Without it nothing about rooms is announced or sent.
+
+Once connected, the client asks to join each room and prints what the server answers, for example:
+
+```
+[ostp] Room "factorio": asking to join
+[ostp] Room "factorio": joined as 10.88.7.2 in 10.88.0.0/16; ports udp/34197
+[ostp] Room "factorio": alice (10.88.41.7) is here
+```
+
+or the refusal in the server's words (`no room "factorio" for this key`, `this server has no rooms`, `this server does not support rooms`). Members coming and going are printed as they happen. The state is also in `ostp_client::rooms::status()` (name, joined, own address, network, ports, members with addresses and whether they are here, the error) for an app to show; the apps do not show it yet.
+
+**Hosting.** Start the game as usual on this computer and tell the others your room address (the line `joined as ...`). Datagrams the others send arrive at `127.0.0.1:<port>`, from one local socket per remote flow, and the game's answers go back. Only the ports the room lists are served; a game that listens only on a LAN address is not reachable (it must listen on `127.0.0.1` as well, which most do).
+
+**Joining.** Connect in the game to the host's room address and the game's port. In TUN mode the room network is routed into the tunnel while the room is joined and removed with it, and the exclusions never take it out of the tunnel (even an excluded `10.0.0.0/8`); a program in proxy mode must send its UDP through the SOCKS5 proxy. The room network gets a route of its own, more specific than the default one, so a LAN that uses the same addresses as the room network is taken over by the room while joined; change the server's `subnet` then.
+
+The client reconnects to the rooms on its own after a lost path, on the same carrier (it was asked to join them; it never switches carrier). A room that cannot be joined does not stop the tunnel. Not covered: TCP between members, broadcast and LAN discovery (joiners connect by the host's address).
+
 ## Updates
 
 `ostp update` re-runs the install script for a channel (`--branch stable|beta|alpha`, `--version` for an exact release); `ostp -V` shows the installed version with its channel. The apps check GitHub for a newer stable or beta release (never alpha) and install it only when the user presses the button (see [integrations.md](integrations.md#updates)).

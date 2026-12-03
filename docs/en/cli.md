@@ -80,12 +80,15 @@ ostp links
 ostp links qr --all
 ```
 
-### `ostp connect <url>`
+### `ostp connect <url> [--room NAME]…`
 
-Build a client config from one `ostp://` share link, save it to `--config` (asks where when interactive: `prompt_client_options` asks TUN and mux questions on a terminal; non-terminal doesn't), ask nothing else. Validates `pk`. Prints saved path. Nothing about a server changes. Then run `ostp`. (`ostp connect` is `Connect { url }`.)
+Build a client config from one `ostp://` share link, save it to `--config` (asks where when interactive: `prompt_client_options` asks TUN and mux questions on a terminal; non-terminal doesn't), ask nothing else. Validates `pk`. Prints saved path. Nothing about a server changes. Then run `ostp`. (`ostp connect` is `Connect { url, rooms }`.)
+
+`--room NAME` (repeatable) joins that room of the server once connected: a private UDP network with the room's other members (see [client.md](client.md#rooms)). Without it no room is joined. The join, the member list and the addresses are printed as `[ostp] Room "NAME": ...` lines.
 
 ```bash
 ostp connect 'ostp://KEY@vpn.example.com:443?type=uot&tls=1&path=/secret&pk=…'
+ostp connect 'ostp://KEY@vpn.example.com:443?pk=…' --room factorio
 ```
 
 ### `ostp import <url>`
@@ -358,6 +361,34 @@ Runs overnet's installer (gateway role). Unix only. Nothing in OSTP config. Then
 #### `ostp overnet exit on|off [--listen IP:PORT] [--no-restart]`
 
 `exit`; `exit_listen` (default `127.0.0.1:9151`, loopback only); `enabled=entry||exit`. Prints `overnet relay --exit socks5://...`. Writes; restarts. 
+
+### `ostp rooms` …
+
+Server only. The `rooms` section: private UDP networks between chosen users (see [server.md](server.md#rooms-a-private-udp-network-between-users)). No restart: every change is validated, written under the config lock with a backup, and the running server applies it itself within 5 seconds. A member is the `name` or `sub_id` of exactly one user of `access_keys`. Nothing exists until a room is added.
+
+#### `ostp rooms [list]`
+
+The rooms, their ports and which address each member gets (the addresses are computed from the config, so this also works with the server stopped). Warns about members that name no user.
+
+#### `ostp rooms add NAME --port udp/34197 [--port …] [--member USER …]`
+
+Creates a room. At least one `--port` (`udp/N`; TCP is refused), any number of `--member`.
+
+#### `ostp rooms remove NAME`
+
+Deletes a room; its members who are in it are told and leave.
+
+#### `ostp rooms member add ROOM USER` / `ostp rooms member remove ROOM USER`
+
+Lets a user join a room / takes it out (a member who is in the room is told and leaves).
+
+#### `ostp rooms ports ROOM PORT…`
+
+Replaces the room's ports.
+
+#### `ostp rooms subnet A.B.C.D/P`
+
+Changes the room network (default `10.88.0.0/16`); members get new addresses.
 
 ### `ostp warp` …
 

@@ -33,6 +33,25 @@ impl Drop for MacosRouteGuard {
     }
 }
 
+/// A route for `net`/`prefix` through the TUN, ahead of anything less specific.
+pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool {
+    let (net, prefix) = crate::network_of(std::net::IpAddr::V4(net), prefix);
+    let route = format!("{net}/{prefix}");
+    let added = Command::new("route")
+        .args(["-q", "add", "-net", &route, "-interface", "utun5"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !added {
+        tracing::warn!("could not route {route} into the tunnel");
+    }
+    added
+}
+
+pub(crate) fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
+    let (net, prefix) = crate::network_of(std::net::IpAddr::V4(net), prefix);
+    let _ = Command::new("route").args(["-q", "delete", "-net", &format!("{net}/{prefix}"), "-interface", "utun5"]).output();
+}
+
 pub async fn create(opts: OstpTunOptions) -> Result<OstpTunInterface> {
     let mut tun_cfg = tun::Configuration::default();
     tun_cfg
