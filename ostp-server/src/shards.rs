@@ -42,6 +42,10 @@ pub(crate) enum Control {
     Drop { sid: u32, token: u64, reason: Option<ostp_core::CloseReason> },
     /// The server is stopping: every session is told, then the shard ends.
     Shutdown(ostp_core::CloseReason),
+    /// Something for a stream of this shard, from the rooms (see `rooms`): a
+    /// room member's datagram, its answer, or news of the room. A member and
+    /// the one it talks to may be served by different shards.
+    Room(crate::rooms::RoomDelivery),
 }
 
 /// The shard each client address is served by.

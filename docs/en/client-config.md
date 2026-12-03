@@ -82,6 +82,7 @@ Nothing here is re-read while the client runs. A change applies on the next star
 | `debug` | boolean or `null` | `null` (= `false`) | Legacy. `true` = log everything, same as `log.privacy = "debug"`. `log.privacy` wins. |
 | `log` | object or `null` | `null` | `{privacy}`. See [log](#log). |
 | `send_hwid` | boolean or `null` | `null` (= `false`) | Send a device id (a hash made for the server; see hwid) when fetching a subscription. Only the subscription server sees it. Off unless turned on. |
+| `rooms` | array of strings or `null` | `null` (= none) | Rooms to join once connected, by name: `["factorio"]`. A client joins a room only because this lists it (or `ostp connect --room`); the server lets it in only if its owner listed this user. See [client.md](client.md#rooms). |
 | `gui` | any JSON or `null` | `null` | Passed through, read by the apps; ignored by the core. Not written by the CLI. |
 | `config_version` | integer or `null` | `null` | Schema version. Currently `6`. `ostp migrate`. |
 

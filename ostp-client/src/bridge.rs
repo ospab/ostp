@@ -424,6 +424,15 @@ pub struct Bridge {
     info_session: Option<usize>,
     /// The pieces of a `ServerInfo` being received.
     info_pieces: ostp_core::relay::ServerInfoAssembler,
+    /// The rooms the user asked to join (see `crate::rooms`); empty unless the
+    /// config names some.
+    rooms: crate::rooms::RoomClient,
+    /// What the game on this machine answered on a room flow's socket.
+    /// Taken by `run`, which waits on it.
+    room_rx: Option<mpsc::UnboundedReceiver<crate::rooms::RoomOut>>,
+    /// The session whose server announced FEATURE_ROOMS and carries the room
+    /// streams, since the sessions were set up.
+    room_session: Option<usize>,
 }
 
 /// Proxy events the loop takes off the channel while the window is full, to
@@ -438,6 +447,7 @@ impl Bridge {
         // Fail at start, not at the first handshake, on a damaged key.
         config.ostp.server_public_key()?;
         ostp_core::logpriv::set_privacy(config.privacy());
+        let (rooms, room_rx) = crate::rooms::RoomClient::new(&config.rooms, config.mode == "tun");
         Ok(Self {
             debug: config.privacy() == ostp_core::logpriv::Privacy::Debug,
             profile: TrafficProfile::JsonRpc,
@@ -491,7 +501,15 @@ impl Bridge {
             restart_deadline: None,
             info_session: None,
             info_pieces: Default::default(),
+            rooms,
+            room_rx: Some(room_rx),
+            room_session: None,
         })
+    }
+
+    /// The rooms of this run and where they stand (for an app or a test).
+    pub fn rooms(&self) -> crate::rooms::RoomsHandle {
+        self.rooms.handle()
     }
 
     pub async fn run(
@@ -502,6 +520,7 @@ impl Bridge {
         mut proxy_rx: mpsc::Receiver<ProxyEvent>,
         proxy_tx: mpsc::UnboundedSender<(u32, ProxyToClientMsg)>,
     ) -> Result<()> {
+        let mut room_rx = self.room_rx.take().expect("the bridge runs once");
         let mut metrics_tick = interval(Duration::from_millis(500));
         let mut keepalive_tick = interval(Duration::from_secs(self.keepalive_interval_sec.clamp(1, 3600)));
         let mut retransmit_tick = interval(Duration::from_millis(10));
@@ -579,6 +598,7 @@ impl Bridge {
                     if self.link != Link::Idle {
                         self.emit_metrics(&tx).await;
                     }
+                    self.rooms.reap(crate::rooms::PEER_IDLE);
                     // An app asked for the server's info (`app::request_server_info`).
                     if crate::app::take_server_info_request() {
                         self.send_info_request().await;
@@ -591,6 +611,12 @@ impl Bridge {
                     }
                 }, if self.udp_rx.is_some() => {
                     self.handle_inbound_udp(udp_msg, &tx, &proxy_tx).await;
+                }
+                // The game on this machine answered a room flow.
+                answer = room_rx.recv(), if live => {
+                    if let Some(answer) = answer {
+                        self.send_room_answer(answer).await;
+                    }
                 }
                 cmd = bridge_rx.recv() => {
                     if !self.handle_bridge_cmd(cmd, &mut bridge_rx, &tx, &proxy_tx).await {
@@ -688,7 +714,12 @@ impl Bridge {
                         let _ = proxy_tx.send((local, ProxyToClientMsg::UdpData(target, Bytes::from(data))));
                     }
                 }
-                _ => tracing::debug!("a datagram of stream {wire_stream_id} is not UDP data, dropped"),
+                Ok(msg @ RelayMessage::RoomData { .. }) => {
+                    if let Some(&local) = self.by_wire.get(&(session_index, wire_stream_id)) {
+                        self.on_room_message(local, msg, tx).await;
+                    }
+                }
+                _ => tracing::debug!("a datagram of stream {wire_stream_id} is not UDP or room data, dropped"),
             }
         }
         for wire_stream_id in resets {
@@ -786,6 +817,18 @@ impl Bridge {
                 crate::app::set_server_info_supported(true);
                 self.send_info_request().await;
             }
+            // The user asked for rooms: asked once per setup, on the first
+            // session whose server knows them.
+            if self.rooms.is_wanted() && self.room_session.is_none() {
+                if bits & ostp_core::relay::FEATURE_ROOMS != 0 {
+                    self.room_session = Some(session_index);
+                    self.join_rooms(session_index, tx).await;
+                } else {
+                    let why = "this server does not support rooms (it is older than the rooms feature)";
+                    self.rooms.refuse_all(why);
+                    let _ = tx.send(UiEvent::Log(format!("Room \"{}\": {why}", self.rooms.wanted().join(", ")))).await;
+                }
+            }
             return;
         }
         if let RelayMessage::ServerInfo { more, ref chunk } = relay_msg {
@@ -807,6 +850,11 @@ impl Bridge {
         let Some(&local) = self.by_wire.get(&(session_index, wire_stream_id)) else {
             return;
         };
+        // A room stream belongs to the rooms, not to a local program.
+        if crate::rooms::is_room_local(local) {
+            self.on_room_message(local, relay_msg, tx).await;
+            return;
+        }
         let Some(route) = self.routes.get_mut(&local) else { return };
         let v6 = route.v6;
         let abort_reason = match &relay_msg {
@@ -862,7 +910,94 @@ impl Bridge {
             | RelayMessage::Pong(_)
             | RelayMessage::Features(_)
             | RelayMessage::InfoRequest
-            | RelayMessage::ServerInfo { .. } => {}
+            | RelayMessage::ServerInfo { .. }
+            | RelayMessage::RoomJoin(_)
+            | RelayMessage::RoomJoined { .. }
+            | RelayMessage::RoomPeer { .. }
+            | RelayMessage::RoomData { .. } => {}
+        }
+    }
+
+    /// Asks to join each room the user named, one stream each, on `session`.
+    async fn join_rooms(&mut self, session: usize, tx: &mpsc::Sender<UiEvent>) {
+        let names: Vec<String> = self.rooms.wanted().to_vec();
+        for (index, name) in names.into_iter().enumerate() {
+            let local = crate::rooms::ROOM_LOCAL_BASE + index as u32;
+            if let Err(why) = self.open_route_in(local, session) {
+                let line = format!("Room \"{name}\": cannot open a stream: {why}");
+                let _ = tx.send(UiEvent::Log(line)).await;
+                continue;
+            }
+            self.rooms.opened(local, index);
+            let _ = tx.send(UiEvent::Log(format!("Room \"{name}\": asking to join"))).await;
+            self.send_on_route(local, RelayMessage::RoomJoin(name), false, tx).await;
+        }
+    }
+
+    /// What the server sent on a room stream, or what the other members' flows
+    /// bring to the host.
+    async fn on_room_message(&mut self, local: u32, msg: RelayMessage, tx: &mpsc::Sender<UiEvent>) {
+        let line = match msg {
+            RelayMessage::RoomJoined { addr, prefix, ports } => self.rooms.joined(local, addr, prefix, ports),
+            RelayMessage::RoomPeer { addr, online, name } => self.rooms.peer(local, addr, online, name),
+            RelayMessage::Error(why) => {
+                self.release_route(local);
+                self.rooms.ended(local, &format!("the server refused: {why}"))
+            }
+            RelayMessage::Close | RelayMessage::Abort(_) => {
+                self.release_route(local);
+                self.rooms.ended(local, "the server ended the room stream")
+            }
+            RelayMessage::RoomData { peer, peer_port, port, data } => {
+                if let Err(why) = self.rooms.deliver(local, peer, peer_port, port, data).await {
+                    tracing::debug!("room data from {peer}:{peer_port} dropped: {why}");
+                }
+                None
+            }
+            // Nothing else is said on a room stream.
+            _ => None,
+        };
+        if let Some(line) = line {
+            let _ = tx.send(UiEvent::Log(line)).await;
+        }
+    }
+
+    /// The game answered a room flow: back to the flow, on its room stream.
+    async fn send_room_answer(&mut self, answer: crate::rooms::RoomOut) {
+        self.rooms.touch(&answer);
+        let msg = RelayMessage::RoomData { peer: answer.peer, peer_port: answer.peer_port, port: answer.port, data: answer.data };
+        // Nobody is told of a failure to pack one datagram of a game's traffic.
+        let (tx, _rx) = mpsc::channel(1);
+        self.send_on_route(answer.local, msg, true, &tx).await;
+    }
+
+    /// Sends one message on the stream of `local`: as a datagram in v6 when it
+    /// is one (UDP is neither ordered nor resent), otherwise in the stream.
+    async fn send_on_route(&mut self, local: u32, msg: RelayMessage, datagram: bool, tx: &mpsc::Sender<UiEvent>) {
+        let Some(route) = self.routes.get(&local) else { return };
+        let (index, stream_id, v6) = (route.session, route.wire, route.v6);
+        let Some(session) = self.sessions.get_mut(index) else { return };
+        let payload = Bytes::from(msg.encode());
+        let event = if datagram && v6 { OstpEvent::OutboundDatagram(stream_id, payload) } else { OstpEvent::Outbound(stream_id, payload) };
+        match session.machine.on_event(event) {
+            Ok(ProtocolAction::SendDatagram(frame)) => {
+                if send_datagram(&session.socket, &frame, self.transport_mode == "udp").await.is_ok() {
+                    self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
+                }
+            }
+            Ok(ProtocolAction::Multiple(list)) => {
+                for item in list {
+                    if let ProtocolAction::SendDatagram(frame) = item {
+                        if send_datagram(&session.socket, &frame, self.transport_mode == "udp").await.is_ok() {
+                            self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = tx.send(UiEvent::Log(format!("Protocol error packing a room message: {e}"))).await;
+            }
         }
     }
 
@@ -889,6 +1024,10 @@ impl Bridge {
     }
 
     fn clear_routes(&mut self) {
+        // The room streams went with the routes; they are asked for again with
+        // the next session.
+        self.rooms.link_lost();
+        self.room_session = None;
         self.routes.clear();
         self.by_wire.clear();
         self.pending_resets.clear();
@@ -917,6 +1056,14 @@ impl Bridge {
             return Err("reconnecting".to_string());
         }
         let index = rand::thread_rng().gen_range(0..count);
+        self.open_route_in(local, index)
+    }
+
+    /// The same on the session `index`.
+    fn open_route_in(&mut self, local: u32, index: usize) -> std::result::Result<(), String> {
+        if index >= self.sessions.len() {
+            return Err("reconnecting".to_string());
+        }
         let session = &mut self.sessions[index];
         let (wire, v6) = if session.machine.is_v6() {
             let wire = session
@@ -1484,9 +1631,12 @@ impl Bridge {
         use ostp_core::relay::{FEATURE_FLOW_CONTROL, FEATURE_SERVER_INFO};
         self.info_session = None;
         self.info_pieces = Default::default();
+        self.room_session = None;
         crate::app::set_server_info_supported(false);
+        // The rooms bit is announced only when the user asked for a room.
+        let rooms = if self.rooms.is_wanted() { ostp_core::relay::FEATURE_ROOMS } else { 0 };
         for session in self.sessions.iter_mut() {
-            let bits = if session.machine.is_v6() { FEATURE_SERVER_INFO } else { FEATURE_FLOW_CONTROL | FEATURE_SERVER_INFO };
+            let bits = rooms | if session.machine.is_v6() { FEATURE_SERVER_INFO } else { FEATURE_FLOW_CONTROL | FEATURE_SERVER_INFO };
             let payload = Bytes::from(RelayMessage::Features(bits).encode());
             if let Ok(ProtocolAction::SendDatagram(frame)) = session.machine.on_event(OstpEvent::Outbound(0, payload)) {
                 let _ = send_datagram(&session.socket, &frame, false).await;

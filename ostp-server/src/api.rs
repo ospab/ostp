@@ -424,6 +424,11 @@ pub fn create_api_router(state: ApiState) -> Router {
         .route("/dns/test", post(handle_dns_test))
         .route("/dns/meta", get(handle_dns_meta))
         .route("/overnet", get(handle_overnet_status).put(handle_overnet_put))
+        .route("/rooms", get(handle_rooms_get).put(handle_rooms_put).post(handle_rooms_add))
+        .route("/rooms/{name}", axum::routing::delete(handle_rooms_remove))
+        .route("/rooms/{name}/members", post(handle_rooms_member_add))
+        .route("/rooms/{name}/members/{member}", axum::routing::delete(handle_rooms_member_remove))
+        .route("/rooms/{name}/ports", put(handle_rooms_ports))
         // Every body here is small except a pasted config.json; a larger one is a mistake or an attack.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY));
 
@@ -2446,6 +2451,202 @@ async fn handle_overnet_put(
         }
     }
     (StatusCode::OK, ApiResponse::success(state.router.overnet().status()))
+}
+
+// ── Rooms ────────────────────────────────────────────────────────────────────
+
+/// The `rooms` section as written, and who is in each room now.
+#[derive(Serialize)]
+struct RoomsReply {
+    config: crate::rooms::RoomsConfig,
+    rooms: Vec<crate::rooms::RoomView>,
+    /// Members that name no user, and the like: the section is applied
+    /// without them.
+    warnings: Vec<String>,
+}
+
+fn rooms_reply(state: &ApiState, config: crate::rooms::RoomsConfig, warnings: Vec<String>) -> RoomsReply {
+    RoomsReply { config, rooms: state.router.rooms.snapshot(), warnings }
+}
+
+/// The users a `members` entry would name.
+fn users_named(state: &ApiState, id: &str) -> usize {
+    state
+        .access_keys
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|m| crate::rooms::member_matches(id, m.name.as_deref(), m.sub_id.as_deref()))
+        .count()
+}
+
+/// A member must be exactly one user: a name nobody has, or two users of one
+/// name, would leave a seat nobody can take.
+fn check_member(state: &ApiState, id: &str) -> Result<(), String> {
+    match users_named(state, id) {
+        1 => Ok(()),
+        0 => Err(format!("no user is called \"{id}\" (a member is a user's name or sub_id)")),
+        _ => Err(format!("more than one user is called \"{id}\": give the sub_id of the one you mean")),
+    }
+}
+
+/// Reads the rooms from config.json, lets `change` edit them, writes them
+/// back and applies them at once (the file watcher would do it within 5 s).
+fn change_rooms(
+    state: &ApiState,
+    change: impl FnOnce(&mut crate::rooms::RoomsConfig) -> Result<(), String>,
+) -> Result<(crate::rooms::RoomsConfig, Vec<String>), String> {
+    let path = state.config_path.as_ref().ok_or("the server runs without a config file, so rooms cannot be saved")?;
+    let mut saved = None;
+    edit_config(path, true, |v| {
+        let mut cfg = crate::rooms::RoomsConfig::from_value(v.get("rooms"))?;
+        change(&mut cfg)?;
+        cfg.validate()?;
+        v["rooms"] = serde_json::to_value(&cfg).map_err(|e| e.to_string())?;
+        saved = Some(cfg);
+        Ok(())
+    })?;
+    let cfg = saved.ok_or("nothing was changed")?;
+    let keys = state.access_keys.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let warnings = state.router.rooms.apply(&cfg, &keys)?;
+    Ok((cfg, warnings))
+}
+
+async fn handle_rooms_get(State(state): State<ApiState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    let cfg = match &state.config_path {
+        Some(path) => match crate::config_io::parse_config(path).and_then(|v| crate::rooms::RoomsConfig::from_value(v.get("rooms"))) {
+            Ok(c) => c,
+            Err(e) => return api_error(&e),
+        },
+        None => crate::rooms::RoomsConfig::default(),
+    };
+    (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, Vec::new())))
+}
+
+/// Replaces the whole section.
+async fn handle_rooms_put(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Json(new): Json<crate::rooms::RoomsConfig>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    for room in &new.list {
+        for m in &room.members {
+            if let Err(e) = check_member(&state, m) {
+                return api_error(&e);
+            }
+        }
+    }
+    match change_rooms(&state, |cfg| {
+        *cfg = new;
+        Ok(())
+    }) {
+        Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
+        Err(e) => api_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct AddRoomRequest {
+    name: String,
+    ports: Vec<String>,
+    #[serde(default)]
+    members: Vec<String>,
+}
+
+async fn handle_rooms_add(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<AddRoomRequest>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    for m in &req.members {
+        if let Err(e) = check_member(&state, m) {
+            return api_error(&e);
+        }
+    }
+    match change_rooms(&state, |cfg| cfg.add_room(&req.name, req.ports, req.members)) {
+        Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
+        Err(e) => api_error(&e),
+    }
+}
+
+async fn handle_rooms_remove(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    match change_rooms(&state, |cfg| cfg.remove_room(&name)) {
+        Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
+        Err(e) => api_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct MemberRequest {
+    member: String,
+}
+
+async fn handle_rooms_member_add(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<MemberRequest>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    if let Err(e) = check_member(&state, &req.member) {
+        return api_error(&e);
+    }
+    match change_rooms(&state, |cfg| cfg.add_member(&name, &req.member)) {
+        Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
+        Err(e) => api_error(&e),
+    }
+}
+
+async fn handle_rooms_member_remove(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Path((name, member)): Path<(String, String)>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    match change_rooms(&state, |cfg| cfg.remove_member(&name, &member)) {
+        Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
+        Err(e) => api_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct PortsRequest {
+    ports: Vec<String>,
+}
+
+async fn handle_rooms_ports(
+    State(state): State<ApiState>,
+    headers: axum::http::HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<PortsRequest>,
+) -> impl IntoResponse {
+    if !check_token(&state, &headers) {
+        return api_unauthorized::<RoomsReply>();
+    }
+    match change_rooms(&state, |cfg| cfg.set_ports(&name, req.ports)) {
+        Ok((cfg, warnings)) => (StatusCode::OK, ApiResponse::success(rooms_reply(&state, cfg, warnings))),
+        Err(e) => api_error(&e),
+    }
 }
 
 #[derive(Serialize)]

@@ -113,6 +113,39 @@ pub fn refresh_bypass_routes() -> bool {
     false
 }
 
+/// Sends `net`/`prefix` into the tunnel with a route of its own, more specific
+/// than the default route, so that nothing else (a LAN on the same addresses,
+/// an excluded network that covers them) can take it away. For a network that
+/// exists only inside the tunnel, such as a room's. False when no route was
+/// added: no tunnel up, an unsupported system (Android routes everything into
+/// its VPN already), or the system refused. Blocking: it runs the system's
+/// route tool.
+pub fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool {
+    #[cfg(target_os = "windows")]
+    return windows::route_through_tunnel(net, prefix);
+    #[cfg(target_os = "linux")]
+    return linux::route_through_tunnel(net, prefix);
+    #[cfg(target_os = "macos")]
+    return macos::route_through_tunnel(net, prefix);
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (net, prefix);
+        false
+    }
+}
+
+/// Takes back what `route_through_tunnel` added.
+pub fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
+    #[cfg(target_os = "windows")]
+    windows::unroute_through_tunnel(net, prefix);
+    #[cfg(target_os = "linux")]
+    linux::unroute_through_tunnel(net, prefix);
+    #[cfg(target_os = "macos")]
+    macos::unroute_through_tunnel(net, prefix);
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let _ = (net, prefix);
+}
+
 impl OstpTunInterface {
     #[allow(unused_variables)]
     pub async fn create(opts: OstpTunOptions) -> Result<Self> {

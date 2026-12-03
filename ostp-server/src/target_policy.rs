@@ -18,6 +18,10 @@ pub struct TargetPolicy {
     pub local_access: bool,
     /// Loopback ports open to clients without `local_access`.
     pub loopback_ports: Vec<u16>,
+    /// IPv4 networks (address, prefix) that no connection leaves for, even
+    /// with `local_access`: the room network, whose addresses mean a member
+    /// and nothing else.
+    pub closed_networks: Vec<(std::net::Ipv4Addr, u8)>,
 }
 
 // One classification for the whole workspace (client, CLI, overnet exit).
@@ -31,7 +35,7 @@ impl TargetPolicy {
 
     pub fn allows(&self, addr: SocketAddr) -> bool {
         let ip = addr.ip();
-        if is_special(ip) {
+        if is_special(ip) || self.in_closed_network(ip) {
             return false;
         }
         if is_loopback(ip) {
@@ -43,12 +47,28 @@ impl TargetPolicy {
         true
     }
 
+    fn in_closed_network(&self, ip: std::net::IpAddr) -> bool {
+        let v4 = match ip {
+            std::net::IpAddr::V4(v4) => v4,
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => v4,
+                None => return false,
+            },
+        };
+        self.closed_networks.iter().any(|&(net, prefix)| {
+            let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(prefix.min(32))) };
+            u32::from(v4) & mask == u32::from(net) & mask
+        })
+    }
+
     pub fn check(&self, addr: SocketAddr) -> anyhow::Result<()> {
         if self.allows(addr) {
             return Ok(());
         }
         let ip = addr.ip();
-        let why = if is_special(ip) {
+        let why = if self.in_closed_network(ip) {
+            "the room network: it reaches members of a room and nothing else"
+        } else if is_special(ip) {
             "a link-local or reserved address (cloud metadata lives there)"
         } else if is_loopback(ip) {
             "a service on the server itself"
@@ -69,7 +89,7 @@ mod tests {
 
     #[test]
     fn default_policy() {
-        let p = TargetPolicy { local_access: false, loopback_ports: vec![9090, 53] };
+        let p = TargetPolicy { local_access: false, loopback_ports: vec![9090, 53], ..Default::default() };
         assert!(p.allows(a("93.184.216.34:443")));
         assert!(p.allows(a("[2606:4700::1111]:443")));
         assert!(p.allows(a("127.0.0.1:9090")), "the panel");
@@ -88,8 +108,21 @@ mod tests {
     }
 
     #[test]
+    fn the_room_network_is_closed_even_with_local_access() {
+        let p = TargetPolicy {
+            local_access: true,
+            loopback_ports: vec![],
+            closed_networks: vec![(std::net::Ipv4Addr::new(10, 88, 0, 0), 16)],
+        };
+        assert!(!p.allows(a("10.88.3.4:34197")));
+        assert!(!p.allows(a("[::ffff:10.88.3.4]:34197")));
+        assert!(p.allows(a("10.89.0.1:34197")), "the rest of the private ranges is the owner's choice");
+        assert!(p.check(a("10.88.3.4:1")).unwrap_err().to_string().contains("room network"));
+    }
+
+    #[test]
     fn local_access_opens_this_machine_and_lans_but_never_metadata() {
-        let p = TargetPolicy { local_access: true, loopback_ports: vec![] };
+        let p = TargetPolicy { local_access: true, loopback_ports: vec![], ..Default::default() };
         assert!(p.allows(a("127.0.0.1:6379")));
         assert!(p.allows(a("192.168.1.1:80")));
         assert!(!p.allows(a("169.254.169.254:80")));
