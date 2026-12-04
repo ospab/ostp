@@ -8,6 +8,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Fixed
+- The Linux MIPS (mipsel) build of 0.5.1-alpha.1 did not compile: the rooms and UDP association code used 64-bit atomics, which 32-bit MIPS lacks. They now use `portable-atomic`, as the rest of the code does.
+
 ## [0.5.1-alpha.1] - 2026-12-04
 
 ### Added
