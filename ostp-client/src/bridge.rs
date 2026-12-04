@@ -827,7 +827,11 @@ impl Bridge {
             if self.room_session.is_none() {
                 self.room_session = Some(session_index);
                 let outs = self.rooms.on_features(bits & ostp_core::relay::FEATURE_ROOMS != 0);
-                self.run_room_outs(outs, tx).await;
+                // A room asked for at start that cannot be joined (no rooms on
+                // the server, no display name, not TUN) says why in the log too,
+                // not only to an app: the console client has nothing else.
+                let line = self.rooms.handle().status().problem.map(|p| p.message);
+                self.finish_room(outs, line, tx).await;
             }
             return;
         }

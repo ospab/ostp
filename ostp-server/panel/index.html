@@ -251,6 +251,9 @@ tr:last-child td { border-bottom: 0; }
     <button class="nav" data-page="overnet" data-tt="overnet">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="5" cy="5" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><path d="M6.5 6.5 10 10M17.5 6.5 14 10M6.5 17.5 10 14M17.5 17.5 14 14"/></svg>
       <span data-t="overnet">overnet</span></button>
+    <button class="nav" data-page="rooms" data-tt="rooms">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><circle cx="9" cy="11" r="2.5"/><circle cx="15" cy="11" r="2.5"/><path d="M5.5 17a3.5 3.5 0 0 1 7 0M11.5 17a3.5 3.5 0 0 1 7 0"/></svg>
+      <span data-t="rooms">Rooms</span></button>
     <button class="nav" data-page="activity" data-tt="activity">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
       <span data-t="activity">Activity</span></button>
@@ -487,6 +490,38 @@ tr:last-child td { border-bottom: 0; }
       </div>
     </section>
 
+    <!-- Rooms -->
+    <section id="page-rooms" class="hidden">
+      <div class="page-head">
+        <div><h1 data-t="rooms">Rooms</h1><div class="sub" data-t="rooms_sub">A shared network for clients in TUN mode: members see each other at 10.88.x.x, as on one LAN. No rooms means the feature is off and clients are not told about it.</div></div>
+        <div class="row"><span class="pill" id="rm-state" role="status"></span><button class="btn sm" id="btn-rm-refresh" data-t="refresh">Refresh</button></div>
+      </div>
+      <div class="card">
+        <label class="chk"><input type="checkbox" id="rm-user-rooms"> <span data-t="rm_user_rooms">Users may create their own rooms (joined with a password)</span></label>
+        <p class="mini" id="rm-limits"></p>
+        <p class="note warn hidden" id="rm-warnings" role="status"></p>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3 data-t="rm_list">Rooms</h3>
+        <div class="table-wrap"><table><thead><tr><th data-t="rm_name">Name</th><th data-t="rm_origin">Made by</th><th data-t="rm_access">Access</th><th data-t="rm_ports">Ports</th><th data-t="rm_members">Members</th><th></th></tr></thead><tbody id="rm-rows"></tbody></table></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3 data-t="rm_add">New room</h3>
+        <div class="row"><label class="lbl" style="margin:0;min-width:160px" for="rm-name" data-t="rm_name">Name</label><input class="input" id="rm-name" placeholder="factorio" style="max-width:260px" autocomplete="off" spellcheck="false"></div>
+        <div class="row" style="margin-top:8px"><label class="lbl" style="margin:0;min-width:160px" for="rm-pass" data-t="rm_password">Password</label><input class="input" id="rm-pass" type="password" style="max-width:260px" autocomplete="new-password" data-tp="rm_pass_ph" placeholder="8+ characters, or empty"></div>
+        <div class="row" style="margin-top:8px"><label class="lbl" style="margin:0;min-width:160px" for="rm-members-in" data-t="rm_members">Members</label><input class="input grow" id="rm-members-in" data-tp="rm_members_ph" placeholder="user names or sub_id, comma separated" autocomplete="off" spellcheck="false"></div>
+        <div class="row" style="margin-top:8px"><label class="lbl" style="margin:0;min-width:160px" for="rm-ports-in" data-t="rm_ports">Ports</label><input class="input grow" id="rm-ports-in" data-tp="rm_ports_ph" placeholder="empty: everything; or udp/34197, tcp/25565, icmp" autocomplete="off" spellcheck="false"></div>
+        <label class="chk" style="margin-top:10px"><input type="checkbox" id="rm-listed"> <span data-t="rm_listed">Show in every user's room list</span></label>
+        <p class="mini" data-t="rm_add_help">Members join without a password. With a password, anyone with a valid key who knows it may join. A room needs one of the two.</p>
+        <div class="row" style="justify-content:flex-end;margin-top:10px"><span class="note" id="rm-add-note" role="status"></span><button class="btn primary" id="btn-rm-add" data-t="rm_create">Create</button></div>
+      </div>
+      <div class="card" style="margin-top:14px">
+        <h3 data-t="rm_banned">Banned from rooms</h3>
+        <div id="rm-bans" class="mini"></div>
+        <div class="row" style="margin-top:8px"><input class="input" id="rm-ban-user" style="max-width:260px" data-tp="rm_ban_ph" placeholder="user name or sub_id" autocomplete="off" spellcheck="false"><button class="btn sm" id="btn-rm-ban" data-t="rm_ban">Ban</button></div>
+      </div>
+    </section>
+
     <!-- Activity -->
     <section id="page-activity" class="hidden">
       <div class="page-head">
@@ -663,6 +698,19 @@ const I18N = {
     ov_addr_bad: 'Address {a}: use host:port, for example 127.0.0.1:9150 (port 1 to 65535).',
     ov_exit_confirm: 'Turn on the exit?', ov_exit_confirm_text: "Traffic of overnet users will leave from this server's IP, and you answer for it. Turn it on only if you accept that.", ov_exit_on: 'Turn on',
     ev_overnet: 'Saved overnet settings', f_overnet: 'overnet settings not saved: {err}',
+    rooms: 'Rooms', rooms_sub: 'A shared network for clients in TUN mode: members see each other at 10.88.x.x, as on one LAN. No rooms means the feature is off and clients are not told about it.',
+    refresh: 'Refresh', rm_user_rooms: 'Users may create their own rooms (joined with a password)', rm_list: 'Rooms', rm_name: 'Name', rm_origin: 'Made by',
+    rm_access: 'Access', rm_ports: 'Ports', rm_members: 'Members', rm_add: 'New room', rm_password: 'Password', rm_pass_ph: '8+ characters, or empty',
+    rm_members_ph: 'user names or sub_id, comma separated', rm_ports_ph: 'empty: everything; or udp/34197, tcp/25565, icmp',
+    rm_listed: "Show in every user's room list", rm_add_help: 'Members join without a password. With a password, anyone with a valid key who knows it may join. A room needs one of the two.',
+    rm_create: 'Create', rm_banned: 'Banned from rooms', rm_ban_ph: 'user name or sub_id', rm_ban: 'Ban', rm_unban: 'Unban', rm_nobody: 'Nobody.',
+    rm_on: 'On', rm_off: 'Off: no rooms', rm_owner: 'you', rm_user: 'user {u}', rm_pw: 'password', rm_members_only: 'members only', rm_listed_tag: 'listed',
+    rm_all_ports: 'everything', rm_empty: 'No rooms yet.', rm_online: 'online', rm_idle: 'idle {h} h', rm_delete: 'Delete',
+    rm_del_confirm: 'Delete room {n}?', rm_del_text: 'Its members are disconnected from it now.', rm_name_needed: 'Give the room a name.',
+    rm_pw_short: 'A room password must be at least 8 characters.', rm_need_access: 'Give members or a password: otherwise nobody can join.',
+    rm_created: 'Room created', rm_deleted: 'Room deleted', rm_saved: 'Applied without a restart and saved',
+    rm_limits: 'Up to {m} members a room, {r} rooms; passwords of at least {p} characters.',
+    ev_rooms: 'Changed rooms: {x}', f_rooms: 'Rooms not changed: {err}',
     dns_services: 'Block services', dns_on: 'Filtering on', dns_off: 'Filtering off', dns_turn_on: 'Turn on', dns_turn_off: 'Turn off',
     dns_block: 'Block', dns_allow: 'Allow', dns_cached_n: '{n} from cache', dns_pct: '{p}% of queries', dns_lists_n: '{n} lists',
     dns_saved: 'Applied without a restart and saved', dns_updated: 'Lists updated: {ok} of {n}', dns_rules_count: '{n} rules', dns_unsupported: '{n} unsupported',
@@ -781,6 +829,19 @@ const I18N = {
     ov_addr_bad: 'Адрес {a}: нужен вид хост:порт, например 127.0.0.1:9150 (порт от 1 до 65535).',
     ov_exit_confirm: 'Включить выход?', ov_exit_confirm_text: 'Трафик пользователей overnet будет уходить с IP этого сервера, и отвечаете за него вы. Включайте, только если вы с этим согласны.', ov_exit_on: 'Включить',
     ev_overnet: 'Сохранены настройки overnet', f_overnet: 'Настройки overnet не сохранены: {err}',
+    rooms: 'Комнаты', rooms_sub: 'Общая сеть для клиентов в режиме TUN: участники видят друг друга по адресам 10.88.x.x, как в одной локальной сети. Нет комнат — функция выключена, и клиентам о ней не сообщается.',
+    refresh: 'Обновить', rm_user_rooms: 'Пользователи могут создавать свои комнаты (вход по паролю)', rm_list: 'Комнаты', rm_name: 'Имя', rm_origin: 'Создал',
+    rm_access: 'Доступ', rm_ports: 'Порты', rm_members: 'Участники', rm_add: 'Новая комната', rm_password: 'Пароль', rm_pass_ph: 'от 8 символов или пусто',
+    rm_members_ph: 'имена пользователей или sub_id через запятую', rm_ports_ph: 'пусто: всё; или udp/34197, tcp/25565, icmp',
+    rm_listed: 'Показывать в списке комнат у всех', rm_add_help: 'Участники входят без пароля. С паролем войти может любой с действующим ключом, кто его знает. Нужно одно из двух.',
+    rm_create: 'Создать', rm_banned: 'Запрет на комнаты', rm_ban_ph: 'имя пользователя или sub_id', rm_ban: 'Запретить', rm_unban: 'Разрешить', rm_nobody: 'Никого.',
+    rm_on: 'Включены', rm_off: 'Выключены: комнат нет', rm_owner: 'вы', rm_user: 'пользователь {u}', rm_pw: 'пароль', rm_members_only: 'только участники', rm_listed_tag: 'в списке',
+    rm_all_ports: 'всё', rm_empty: 'Комнат пока нет.', rm_online: 'в сети', rm_idle: 'простаивает {h} ч', rm_delete: 'Удалить',
+    rm_del_confirm: 'Удалить комнату {n}?', rm_del_text: 'Её участники сразу будут отключены от неё.', rm_name_needed: 'Дайте комнате имя.',
+    rm_pw_short: 'Пароль комнаты — не короче 8 символов.', rm_need_access: 'Укажите участников или пароль: иначе войти не сможет никто.',
+    rm_created: 'Комната создана', rm_deleted: 'Комната удалена', rm_saved: 'Применено без перезапуска и сохранено',
+    rm_limits: 'До {m} участников в комнате, до {r} комнат; пароли от {p} символов.',
+    ev_rooms: 'Изменены комнаты: {x}', f_rooms: 'Комнаты не изменены: {err}',
     dns_services: 'Блокировать сервисы', dns_on: 'Фильтрация включена', dns_off: 'Фильтрация выключена', dns_turn_on: 'Включить', dns_turn_off: 'Выключить',
     dns_block: 'Заблокировать', dns_allow: 'Разрешить', dns_cached_n: 'из кэша: {n}', dns_pct: '{p}% запросов', dns_lists_n: 'списков: {n}',
     dns_saved: 'Применено без перезапуска и сохранено', dns_updated: 'Списки обновлены: {ok} из {n}', dns_rules_count: 'правил: {n}', dns_unsupported: 'не поддерживается: {n}',
@@ -960,7 +1021,7 @@ function audit(key, x) {
 let status = null, users = [], page = 'overview', timer = null, live = null;
 const samples = []; // [{t, up, down}] totals over time
 let sortKey = 'down', sortDir = -1, filter = 'all';
-const PAGES = ['overview', 'users', 'routing', 'config', 'dns', 'overnet', 'activity'];
+const PAGES = ['overview', 'users', 'routing', 'config', 'dns', 'overnet', 'rooms', 'activity'];
 
 // ── login ─────────────────────────────────────────────────────────────
 // A half-filled user form survives a lost session: it comes back after signing in.
@@ -1014,6 +1075,7 @@ function go(p) {
   if (p === 'activity') loadLog();
   if (p === 'dns') loadDns(!dnsDirty);
   if (p === 'overnet') loadOvernet(!ovDirty);
+  if (p === 'rooms') loadRooms(true);
   if (p === 'overview') drawChart();
   location.hash = p;
 }
@@ -1075,6 +1137,84 @@ $('btn-ov-save').addEventListener('click', e => busy(e.currentTarget, async () =
     toast(t('ov_saved'));
   } catch (err) { setNote('ov-save-note', t('f_overnet', { err: err.message }), true); fail('f_overnet', err); }
 }));
+
+// ── rooms ─────────────────────────────────────────────────────────────
+function renderRooms(d) {
+  const c = d.config, on = c.list.length > 0 || c.user_rooms;
+  $('rm-state').className = 'pill ' + (on ? 'ok' : '');
+  $('rm-state').textContent = t(on ? 'rm_on' : 'rm_off');
+  $('rm-user-rooms').checked = c.user_rooms;
+  const l = c.limits || {};
+  $('rm-limits').textContent = t('rm_limits', { m: l.max_members ?? 16, r: l.max_rooms ?? 100, p: l.min_password ?? 8 });
+  const w = d.warnings || [];
+  $('rm-warnings').textContent = w.join(' ');
+  $('rm-warnings').classList.toggle('hidden', !w.length);
+  const rows = d.rooms.map(r => {
+    const access = [r.has_password ? t('rm_pw') : t('rm_members_only'), r.listed ? t('rm_listed_tag') : ''].filter(Boolean).join(', ');
+    const by = r.origin === 'user' ? t('rm_user', { u: r.creator || '?' }) : t('rm_owner');
+    const idle = r.idle_hours != null ? ' · ' + t('rm_idle', { h: r.idle_hours }) : '';
+    const members = r.members.length ? r.members.map(m => `<div>${esc(m.name)} <span class="muted">${esc(m.address)}${m.online ? ' · ' + esc(t('rm_online')) : ''}</span></div>`).join('') : '<span class="muted">–</span>';
+    return `<tr><td><b>${esc(r.name)}</b></td><td>${esc(by)}${esc(idle)}</td><td>${esc(access)}</td><td>${esc(r.ports.length ? r.ports.join(', ') : t('rm_all_ports'))}</td><td>${members}</td>`
+      + `<td><button class="btn danger sm" data-rm-del="${esc(r.name)}" data-rm-origin="${esc(r.origin)}">${esc(t('rm_delete'))}</button></td></tr>`;
+  });
+  $('rm-rows').innerHTML = rows.join('') || `<tr><td colspan="6" class="muted">${esc(t('rm_empty'))}</td></tr>`;
+  const bans = c.banned || [];
+  $('rm-bans').innerHTML = bans.length
+    ? bans.map(u => `<div class="row" style="margin-bottom:4px"><span>${esc(u)}</span><button class="btn sm" data-rm-unban="${esc(u)}">${esc(t('rm_unban'))}</button></div>`).join('')
+    : esc(t('rm_nobody'));
+}
+async function loadRooms(loud) {
+  try { renderRooms(await api('rooms')); }
+  catch (err) { if (loud && !(err instanceof Unauthorized)) fail('f_load', err); }
+}
+// Every change answers with the whole state, which is drawn again.
+async function roomsChange(path, opts, what, okKey) {
+  try {
+    renderRooms(await api(path, opts));
+    audit('ev_rooms', what);
+    toast(t(okKey || 'rm_saved'));
+    return true;
+  } catch (err) { if (!(err instanceof Unauthorized)) fail('f_rooms', err); return false; }
+}
+const splitList = s => s.split(',').map(x => x.trim()).filter(Boolean);
+$('btn-rm-refresh').addEventListener('click', e => busy(e.currentTarget, () => loadRooms(true)));
+$('rm-user-rooms').addEventListener('change', async e => {
+  const enabled = e.target.checked;
+  e.target.disabled = true;
+  if (!await roomsChange('room-admin/user-rooms', { method: 'POST', body: { enabled } }, 'user_rooms=' + enabled)) e.target.checked = !enabled;
+  e.target.disabled = false;
+});
+$('btn-rm-add').addEventListener('click', e => busy(e.currentTarget, async () => {
+  const name = $('rm-name').value.trim(), password = $('rm-pass').value;
+  const members = splitList($('rm-members-in').value), ports = splitList($('rm-ports-in').value);
+  if (!name) { setNote('rm-add-note', t('rm_name_needed'), true); $('rm-name').focus(); return; }
+  if (password && password.length < 8) { setNote('rm-add-note', t('rm_pw_short'), true); $('rm-pass').focus(); return; }
+  if (!password && !members.length) { setNote('rm-add-note', t('rm_need_access'), true); $('rm-members-in').focus(); return; }
+  const body = { name, members, ports, listed: $('rm-listed').checked };
+  if (password) body.password = password;
+  setNote('rm-add-note', '');
+  if (await roomsChange('rooms', { method: 'POST', body }, '+' + name, 'rm_created')) {
+    for (const id of ['rm-name', 'rm-pass', 'rm-members-in', 'rm-ports-in']) $(id).value = '';
+    $('rm-listed').checked = false;
+  }
+}));
+$('rm-rows').addEventListener('click', async e => {
+  const b = e.target.closest('[data-rm-del]');
+  if (!b) return;
+  const name = b.dataset.rmDel;
+  if (!await confirmBox(t('rm_del_confirm', { n: name }), t('rm_del_text'), t('rm_delete'))) return;
+  const path = (b.dataset.rmOrigin === 'user' ? 'room-admin/user-room/' : 'rooms/') + encodeURIComponent(name);
+  await busy(b, () => roomsChange(path, { method: 'DELETE' }, '-' + name, 'rm_deleted'));
+});
+$('btn-rm-ban').addEventListener('click', e => busy(e.currentTarget, async () => {
+  const user = $('rm-ban-user').value.trim();
+  if (!user) { $('rm-ban-user').focus(); return; }
+  if (await roomsChange('room-admin/ban', { method: 'POST', body: { user } }, 'ban ' + user)) $('rm-ban-user').value = '';
+}));
+$('rm-bans').addEventListener('click', async e => {
+  const b = e.target.closest('[data-rm-unban]');
+  if (b) await busy(b, () => roomsChange('room-admin/ban/' + encodeURIComponent(b.dataset.rmUnban), { method: 'DELETE' }, 'unban ' + b.dataset.rmUnban));
+});
 
 // ── polling ───────────────────────────────────────────────────────────
 function setLive(ok) {
@@ -1831,6 +1971,7 @@ async function tick() {
       if (page === 'overview') await loadLog();
       if (page === 'dns') await loadDns(false);
       if (page === 'overnet') await loadOvernet(false);
+      if (page === 'rooms') await loadRooms(false);
     }
   } finally {
     ticking = false;
