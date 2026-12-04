@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+## [0.5.1-alpha.2] - 2026-12-04
+
 ### Fixed
 - Desktop app: the Rooms page always said "Connect to a server to use its rooms" while connected: its three commands (`rooms_state`, `rooms_request`, `rooms_set_nick`) were missing from the app's list of allowed commands, so every call was refused. Three commands removed earlier (`get_config`, `get_autostart`, `list_running_processes`) are gone from the list too.
 - The Linux MIPS (mipsel) build of 0.5.1-alpha.1 did not compile: the rooms and UDP association code used 64-bit atomics, which 32-bit MIPS lacks. They now use `portable-atomic`, as the rest of the code does.
