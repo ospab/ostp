@@ -8,6 +8,12 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Added
+- Server panel: a Rooms page. It lists the rooms with who is in them and online, creates the owner's rooms (members, password, ports, listed), deletes any room (a user's too), turns user rooms on or off and bans or unbans a user from rooms.
+
+### Fixed
+- Console client: a room asked for with `--room` that cannot be joined (the server has no rooms, no display name, not TUN mode) now says why in the output instead of nothing.
+
 ## [0.5.1-alpha.2] - 2026-12-04
 
 ### Fixed
