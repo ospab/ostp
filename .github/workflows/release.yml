@@ -449,8 +449,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # The MikroTik container images: `FROM scratch` with the static binary, one
-  # docker archive per architecture (RouterOS imports a single architecture).
+  # The MikroTik container images: the static binary on Alpine with `ip` (TUN mode
+  # runs it; see the Dockerfile), one docker archive per architecture (RouterOS
+  # imports a single architecture).
   publish-tiny-images:
     name: ostp-tiny image for MikroTik (${{ matrix.mikrotik }})
     needs: [publish-tiny, resolve-channel]
@@ -477,6 +478,8 @@ jobs:
           name: tiny-bin-${{ matrix.arch }}
           path: tiny-bin
 
+      # The image is made with `RUN apk add` for its own architecture: ARM runs under QEMU.
+      - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
 
       - name: Build the image archive
