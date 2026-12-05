@@ -65,7 +65,7 @@ enum Command {
     Connect(Options),
 }
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Clone)]
 struct Options {
     link: Option<String>,
     mode: Option<Mode>,
@@ -197,35 +197,67 @@ fn load_config(path: &std::path::Path) -> Result<ClientFileConfig> {
     }
 }
 
+/// What stops a start: `Fatal` ends the program (a bad link or config),
+/// `Retry` is tried again later (the network: the subscription, the server's
+/// name, the connection).
+enum StartError {
+    Fatal(anyhow::Error),
+    Retry(anyhow::Error),
+}
+
 /// A client config from a link, or from the first link of a subscription.
-async fn config_from_link(link: &str) -> Result<ClientFileConfig> {
+async fn config_from_link(link: &str) -> std::result::Result<ClientFileConfig, StartError> {
     let link = if link.trim().to_ascii_lowercase().starts_with("https://") {
         // No device ID is sent: ostp-tiny has no config of its own to say it may.
-        let doc = ostp_client::subscription::fetch_with_device(link.trim(), None)
-            .await
-            .map_err(|e| match ostp_client::subscription::device_error(&e) {
-                Some(d) => anyhow!(
-                    "subscription: {d}\n  ostp-tiny sends no device ID. Use an ostp:// link of this subscription (from the `ostp` app or the panel)."
-                ),
-                None => anyhow!("subscription: {e}"),
-            })?;
+        let doc = ostp_client::subscription::fetch_with_device(link.trim(), None).await.map_err(|e| {
+            match ostp_client::subscription::device_error(&e) {
+                Some(d) => StartError::Fatal(anyhow!(
+                    "subscription: {d}
+  ostp-tiny sends no device ID. Use an ostp:// link of this subscription (from the `ostp` app or the panel)."
+                )),
+                None => StartError::Retry(anyhow!("subscription: {e}")),
+            }
+        })?;
         let links = doc.valid_links();
+        let Some(first) = links.first() else {
+            return Err(StartError::Fatal(anyhow!("subscription '{}' has no usable link", doc.name)));
+        };
         println!("[ostp-tiny] subscription '{}': {} link(s), using the first", doc.name, links.len());
-        links[0].to_uri()
+        first.to_uri()
     } else {
         link.trim().to_string()
     };
-    ostp_client::link::parse_ostp_link(&link).map_err(|e| anyhow!("link: {e}"))
+    ostp_client::link::parse_ostp_link(&link).map_err(|e| StartError::Fatal(anyhow!("link: {e}")))
 }
 
+/// Runs the client, and starts it again after a failure the network may
+/// mend. A router starts the container before its DNS or its uplink is up,
+/// and RouterOS does not restart a container that exited, so giving up at the
+/// first failed lookup would leave the tunnel down until someone notices.
+/// Reconnecting stays on the same server and carrier.
 async fn connect(o: Options) -> Result<()> {
     ostp_client::logging::init_stdout("info");
+    let mut wait = std::time::Duration::from_secs(5);
+    loop {
+        match start(&o).await {
+            Ok(()) => return Ok(()),
+            Err(StartError::Fatal(e)) => return Err(e),
+            Err(StartError::Retry(e)) => {
+                eprintln!("ostp-tiny: {e:#}; trying again in {} s", wait.as_secs());
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(std::time::Duration::from_secs(60));
+            }
+        }
+    }
+}
 
+async fn start(o: &Options) -> std::result::Result<(), StartError> {
+    let o = o.clone();
     let from_link = o.link.is_some();
     let mut cfg = match (&o.link, &o.config) {
         (Some(link), None) => config_from_link(link).await?,
-        (None, Some(path)) => load_config(path)?,
-        _ => bail!("give a link or a config file, not both"),
+        (None, Some(path)) => load_config(path).map_err(StartError::Fatal)?,
+        _ => return Err(StartError::Fatal(anyhow!("give a link or a config file, not both"))),
     };
 
     // A link means a gateway unless told otherwise; a config file keeps its own choice.
@@ -256,10 +288,15 @@ async fn connect(o: Options) -> Result<()> {
 
     let mode = if cfg.tun.as_ref().is_some_and(|t| t.enable) { "tun" } else { "proxy" };
     println!("[ostp-tiny] {}: mode={mode}, server={}", version_line(), cfg.server);
+    if mode == "proxy" {
+        println!("[ostp-tiny] SOCKS5 and HTTP proxy on {}", cfg.socks5_bind.as_deref().unwrap_or("127.0.0.1:1088"));
+    }
 
     let mut runtime = cfg.to_runtime();
     runtime.gui = None;
-    ostp_client::runner::run_client(runtime).await
+    // A router or a board has no desktop proxy settings to change.
+    ostp_client::sysproxy::set_system_proxy_allowed(false);
+    ostp_client::runner::run_client(runtime).await.map_err(StartError::Retry)
 }
 
 fn main() -> ExitCode {

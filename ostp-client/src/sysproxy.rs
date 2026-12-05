@@ -11,6 +11,19 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+/// Whether a proxy-mode run may set the desktop's proxy settings. On by
+/// default (the apps and `ostp`); `ostp-tiny` turns it off, as a router or a
+/// board has no desktop to set and the hints printed instead would be wrong.
+static SYSTEM_PROXY_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_system_proxy_allowed(yes: bool) {
+    SYSTEM_PROXY_ALLOWED.store(yes, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn system_proxy_allowed() -> bool {
+    SYSTEM_PROXY_ALLOWED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(target_os = "windows")]
 use std::process::Command;
 
