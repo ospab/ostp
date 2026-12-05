@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+## [0.5.1-alpha.3] - 2026-12-05
+
 ### Added
 - Server panel: a Rooms page. It lists the rooms with who is in them and online, creates the owner's rooms (members, password, ports, listed), deletes any room (a user's too), turns user rooms on or off and bans or unbans a user from rooms.
 
