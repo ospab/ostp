@@ -112,9 +112,11 @@ The device must be arm64, arm (32-bit ARM) or x86 (`/system/resource print` show
 4. Put the settings in an environment list. `OSTP_LINK` is the access key's link, so treat it as a secret:
 
    ```
-   /container/envs/add name=ostp key=OSTP_LINK value="ostp://..."
-   /container/envs/add name=ostp key=OSTP_MODE value=tun
+   /container/envs/add list=ostp key=OSTP_LINK value="ostp://..."
+   /container/envs/add list=ostp key=OSTP_MODE value=tun
    ```
+
+   RouterOS 7.20 and later call the list `list=`; older versions call it `name=`. A `?` typed in the terminal opens help instead of being entered: write it as `\?` inside the link.
 
    For proxy mode: `OSTP_MODE=proxy` and `OSTP_LISTEN=0.0.0.0:1088`.
 
