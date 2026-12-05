@@ -8,6 +8,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Added
+- `ostp-tiny --exclude CIDR` (`OSTP_EXCLUDE`, separated by commas): addresses and networks kept out of the tunnel. As a gateway in TUN mode the client routed the answers to the LAN's hosts into the tunnel as well; excluding the LAN sends them back the way they came.
+
 ### Fixed
 - `ostp-tiny` exited when the server's name could not be resolved at start (on a MikroTik the container starts before DNS answers, and RouterOS does not restart a container that exited). It now tries again after 5 s, doubling to 60 s, for anything the network may mend (the subscription, the name, the connection); a bad link or config still ends it at once. A subscription with no usable link is an error instead of a crash.
 - `ostp-tiny` in proxy mode printed the desktop hints `socks5://127.0.0.1:1088` and `eval $(ostp proxy-env)`, wrong in a container; it now prints the address it listens on and does not try to set a desktop proxy.

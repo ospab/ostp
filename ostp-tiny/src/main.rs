@@ -30,6 +30,10 @@ subscription is used). Options, with the environment variable of each:
                      127.0.0.1:1088; in a container 0.0.0.0:1088)  OSTP_LISTEN
   --config FILE      a client config (JSON, as `ostp` reads it) instead of a
                      LINK                                          OSTP_CONFIG
+  --exclude CIDR     an address or network that does not go through the
+                     tunnel; repeat for several (OSTP_EXCLUDE, separated by
+                     commas). As a gateway, exclude the LAN it serves, or the
+                     answers to its hosts go into the tunnel     OSTP_EXCLUDE
   (the link itself)                                                OSTP_LINK
 ";
 
@@ -73,6 +77,7 @@ struct Options {
     config: Option<PathBuf>,
     rooms: Vec<String>,
     nick: Option<String>,
+    exclude: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -130,6 +135,7 @@ fn parse_args(args: &[String], env: &dyn Fn(&str) -> Option<String>, rooms: bool
 
     let (mut mode, mut listen, mut config, mut nick) = (None, None, None, None);
     let mut room_list: Vec<String> = Vec::new();
+    let mut exclude: Vec<String> = Vec::new();
     for a in rest {
         if let Some((name, value)) = a.strip_prefix("--").and_then(|s| s.split_once('=')) {
             let value = value.to_string();
@@ -137,6 +143,7 @@ fn parse_args(args: &[String], env: &dyn Fn(&str) -> Option<String>, rooms: bool
                 "mode" => mode = Some(value),
                 "listen" => listen = Some(value),
                 "config" => config = Some(value),
+                "exclude" => exclude.push(value),
                 "room" | "nick" if !rooms => {
                     return Err(format!("--{name}: this build has no rooms (build ostp-tiny with --features rooms)"));
                 }
@@ -172,6 +179,14 @@ fn parse_args(args: &[String], env: &dyn Fn(&str) -> Option<String>, rooms: bool
         }
     }
     let nick = nick.or_else(|| env("OSTP_NICK"));
+    if exclude.is_empty() {
+        if let Some(v) = env("OSTP_EXCLUDE") {
+            exclude = v.split(',').map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).collect();
+        }
+    }
+    if let Some(bad) = exclude.iter().find(|c| ostp_client::tunnel::exclusion::parse_cidr(c).is_none()) {
+        return Err(format!("--exclude takes an IP address or a network like 192.168.88.0/24 (got '{bad}')"));
+    }
 
     match (&link, &config) {
         (Some(_), Some(_)) => return Err("give a link or a config file, not both".to_string()),
@@ -182,7 +197,7 @@ fn parse_args(args: &[String], env: &dyn Fn(&str) -> Option<String>, rooms: bool
         return Err("rooms need --mode tun".to_string());
     }
 
-    Ok(Command::Connect(Options { link, mode, listen, config, rooms: room_list, nick }))
+    Ok(Command::Connect(Options { link, mode, listen, config, rooms: room_list, nick, exclude }))
 }
 
 /// A client config from a client config file.
@@ -294,6 +309,7 @@ async fn start(o: &Options) -> std::result::Result<(), StartError> {
 
     let mut runtime = cfg.to_runtime();
     runtime.gui = None;
+    runtime.exclusions.ips.extend(o.exclude.iter().cloned());
     // A router or a board has no desktop proxy settings to change.
     ostp_client::sysproxy::set_system_proxy_allowed(false);
     ostp_client::runner::run_client(runtime).await.map_err(StartError::Retry)
@@ -373,6 +389,17 @@ mod tests {
         assert_eq!(o.link.as_deref(), Some("ostp://k@h:1"));
         assert_eq!(o.mode, Some(Mode::Proxy));
         assert_eq!(o.listen.as_deref(), Some("0.0.0.0:1088"));
+    }
+
+    #[test]
+    fn exclusions_come_from_options_or_the_environment_and_are_checked() {
+        let none = |_: &str| None;
+        let o = connect_of(parse_args(&args(&["connect", "a", "--exclude", "192.168.88.0/24", "--exclude=10.0.0.5"]), &none, false));
+        assert_eq!(o.exclude, ["192.168.88.0/24", "10.0.0.5"]);
+        let env = |k: &str| if k == "OSTP_EXCLUDE" { Some("192.168.88.0/24, 172.16.0.0/12".to_string()) } else { None };
+        let o = connect_of(parse_args(&args(&["connect", "a"]), &env, false));
+        assert_eq!(o.exclude, ["192.168.88.0/24", "172.16.0.0/12"]);
+        assert!(parse_args(&args(&["connect", "a", "--exclude", "lan"]), &none, false).is_err());
     }
 
     #[test]
