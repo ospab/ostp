@@ -12,7 +12,7 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 - Server panel: a Rooms page. It lists the rooms with who is in them and online, creates the owner's rooms (members, password, ports, listed), deletes any room (a user's too), turns user rooms on or off and bans or unbans a user from rooms.
 
 ### Fixed
-- Rooms on Windows: nothing a member sent reached the room. The route to the room network went through the tunnel's address `10.1.0.1`, so Windows sent room packets from `10.1.0.2` instead of the member's room address, and the server dropped them as spoofed. The route is now on-link on the tunnel adapter, and the room address is the source. Not yet checked on a real machine after the change.
+- Rooms on Windows: nothing a member sent reached the room. The route to the room network went through the tunnel's address `10.1.0.1`, so Windows sent room packets from `10.1.0.2` instead of the member's room address, and the server dropped them as spoofed. The route is now on-link on the tunnel adapter, and the room address is the source; a room route left behind, through `10.1.0.1` or on-link, is removed before the new one is added. Checked by hand on two Windows machines with the route changed the same way: Factorio connects across the room.
 - Console client: a room asked for with `--room` that cannot be joined (the server has no rooms, no display name, not TUN mode) now says why in the output instead of nothing.
 
 ## [0.5.1-alpha.2] - 2026-12-04

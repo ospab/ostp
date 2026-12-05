@@ -44,6 +44,9 @@ static TUN_IF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 /// On-link, the longest matching prefix wins: the room address.
 const ON_LINK: std::net::Ipv4Addr = std::net::Ipv4Addr::UNSPECIFIED;
 
+/// The next hop room routes had before: removed if one is still there.
+const OLD_GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 1, 0, 1);
+
 /// A route for `net`/`prefix` through the TUN, ahead of anything less specific.
 pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool {
     let idx = TUN_IF.load(std::sync::atomic::Ordering::Relaxed);
@@ -52,6 +55,12 @@ pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool 
     }
     let dest = windows_route::sys::network_of(net, prefix);
     let mask = windows_route::sys::prefix_mask(prefix);
+    // A route to the same network left behind (by 0.5.1-alpha.2, which routed
+    // it through 10.1.0.1, or by a crash) would keep the wrong source or make
+    // the add fail with "the object already exists": take both kinds away.
+    for hop in [OLD_GATEWAY, ON_LINK] {
+        let _ = windows_route::sys::delete_ipv4_route(dest, mask, hop, idx);
+    }
     match windows_route::sys::add_ipv4_route(dest, mask, ON_LINK, idx, 1) {
         Ok(()) => true,
         Err(e) => {
@@ -100,7 +109,9 @@ pub(crate) fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
     }
     let dest = windows_route::sys::network_of(net, prefix);
     let mask = windows_route::sys::prefix_mask(prefix);
-    let _ = windows_route::sys::delete_ipv4_route(dest, mask, ON_LINK, idx);
+    for hop in [ON_LINK, OLD_GATEWAY] {
+        let _ = windows_route::sys::delete_ipv4_route(dest, mask, hop, idx);
+    }
 }
 
 pub(crate) fn refresh_bypass_routes() -> bool {
