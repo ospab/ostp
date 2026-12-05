@@ -5,7 +5,7 @@ members = [
     "ostp-server",
     "ostp-jni", "ostp",
     "ostpd"
-, "ostp-tun", "ostp-dns", "ostp-ssh", "ostp-warp", "third_party/netstack-smoltcp"]
+, "ostp-tun", "ostp-dns", "ostp-ssh", "ostp-warp", "third_party/netstack-smoltcp", "ostp-tiny"]
 exclude = ["ostp-gui/src-tauri", "ostp-prober", "ostp-lab"]
 resolver = "2"
 
@@ -33,3 +33,14 @@ portable-atomic = "1.10"
 # ostp-gui/src-tauri is a separate workspace and carries the same patch.
 [patch.crates-io]
 netstack-smoltcp = { path = "third_party/netstack-smoltcp" }
+
+# The smallest client binary (`ostp-tiny`, for routers and boards). Nothing
+# relies on unwinding (no catch_unwind anywhere in ostp-client, ostp-core,
+# ostp-tun), so a panic aborts: the supervisor (systemd, RouterOS) restarts it.
+[profile.release-tiny]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

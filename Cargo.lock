@@ -2404,6 +2404,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ostp-tiny"
+version = "0.5.1"
+dependencies = [
+ "anyhow",
+ "json_comments",
+ "ostp-client",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ostp-tun"
 version = "0.5.1"
 dependencies = [

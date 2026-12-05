@@ -170,6 +170,18 @@ pub fn setup_panic_hook() {
     }));
 }
 
+/// Sets up tracing to stdout only, no file (`ostp-tiny`: a container's log is
+/// its stdout, and a router's flash is not written for it). `level` as in
+/// [`init_tracing`]; `RUST_LOG` overrides it.
+pub fn init_stdout(level: &str) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    let layer = tracing_subscriber::fmt::layer()
+        .with_target(true)
+        .with_ansi(false)
+        .with_writer(std::io::stdout);
+    let _ = tracing_subscriber::registry().with(filter).with(layer).try_init();
+}
+
 /// Sets up tracing into the shared `ostp.log`. `level` is error, warn, info, debug or
 /// trace; `RUST_LOG` overrides it.
 ///

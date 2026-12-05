@@ -55,6 +55,12 @@ jobs:
       # the Android JNI bridge is built for the host and its exports are checked against Kotlin.
       - name: cargo test
         run: cargo test -p ostp-core -p ostp-client -p ostp-server -p ostp -p ostp-ssh -p ostp-jni
+      # The client without its optional parts (what ostp-tiny builds on), and ostp-tiny itself.
+      - name: cargo test (client without default features, ostp-tiny)
+        run: |
+          cargo test -p ostp-client --no-default-features
+          cargo test -p ostp-tiny
+          cargo test -p ostp-tiny --features rooms
 
   linux-binary:
     name: Linux binary (x86_64, musl)
@@ -84,6 +90,55 @@ jobs:
         with:
           name: ostp-linux-amd64
           path: target/x86_64-unknown-linux-musl/release/ostp
+          retention-days: 14
+
+  # ostp-tiny for routers and boards, in its two variants (without and with the
+  # rooms plugin), in the size profile. The size of each stripped binary is
+  # printed. The ARM targets are built by release.yml.
+  tiny:
+    name: ostp-tiny (x86_64, musl, size)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ci-tiny-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ci-tiny-
+      - name: Build (base)
+        run: |
+          cargo build --profile release-tiny --target x86_64-unknown-linux-musl -p ostp-tiny
+          cp target/x86_64-unknown-linux-musl/release-tiny/ostp-tiny ostp-tiny-base
+      - name: Build (rooms)
+        run: |
+          cargo build --profile release-tiny --target x86_64-unknown-linux-musl -p ostp-tiny --features rooms
+          cp target/x86_64-unknown-linux-musl/release-tiny/ostp-tiny ostp-tiny-rooms
+      - name: Size and version
+        run: |
+          for v in base rooms; do
+            echo "ostp-tiny ($v): $(stat -c %s ostp-tiny-$v) bytes"
+            ./ostp-tiny-$v --version
+          done
+          {
+            echo "### ostp-tiny, x86_64 musl, release-tiny, stripped"
+            for v in base rooms; do echo "- $v: $(stat -c %s ostp-tiny-$v) bytes"; done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ostp-tiny-linux-amd64
+          path: |
+            ostp-tiny-base
+            ostp-tiny-rooms
           retention-days: 14
 
   # Windows has its own code paths (TUN through wintun and netsh, socket

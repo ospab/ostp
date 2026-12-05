@@ -76,6 +76,7 @@ where
                     };
                     // A packet for the room that is joined goes to the server
                     // whole, as it is; the netstack never sees it.
+                    #[cfg(feature = "rooms")]
                     if crate::rooms::divert(&frame) {
                         continue;
                     }
@@ -96,8 +97,14 @@ where
     });
 
     // Packets of the room that came from the server are written into the TUN too.
+    // Without the `rooms` feature nothing is ever sent: the sender is dropped
+    // at once and the select below leaves that branch alone.
+    #[cfg(feature = "rooms")]
     let (room_tx, mut room_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    #[cfg(feature = "rooms")]
     crate::rooms::attach_tun_sink(room_tx);
+    #[cfg(not(feature = "rooms"))]
+    let mut room_rx = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>().1;
     let mut stack_to_tun = tokio::spawn(async move {
         loop {
             let frame = tokio::select! {
@@ -368,6 +375,7 @@ where
     // Stop every task and wait for it: a dropped JoinHandle only detaches the task,
     // which would keep the TUN device and the userspace stack alive after the
     // tunnel is stopped, and a restart in the same process would meet the old ones.
+    #[cfg(feature = "rooms")]
     crate::rooms::detach_tun_sink();
     runner_task.abort();
     tun_to_stack.abort();

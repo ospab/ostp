@@ -1,0 +1,25 @@
+[package]
+name = "ostp-tiny"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A small OSTP client for routers and boards: TUN gateway or local proxy, subscriptions, no server"
+repository.workspace = true
+
+[[bin]]
+name = "ostp-tiny"
+path = "src/main.rs"
+
+[features]
+default = []
+# Plugins are features chosen when the binary is built; nothing is loaded at run time.
+# rooms: private networks between users (`--room`, `--nick`).
+rooms = ["ostp-client/rooms"]
+
+[dependencies]
+# Without the client's default features: its optional parts come back through ostp-tiny's own features.
+ostp-client = { path = "../ostp-client", default-features = false }
+anyhow.workspace = true
+tokio.workspace = true
+serde_json = "1.0"
+json_comments = "0.2"

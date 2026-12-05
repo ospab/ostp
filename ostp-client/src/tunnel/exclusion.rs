@@ -81,6 +81,7 @@ impl ExclusionMatcher {
         // The network of a joined room exists nowhere but in the tunnel: an
         // exclusion that happens to cover it (a whole 10.0.0.0/8, say) must
         // not send the room's traffic out of it.
+        #[cfg(feature = "rooms")]
         if crate::rooms::in_active_network(ip) {
             return false;
         }

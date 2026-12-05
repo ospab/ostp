@@ -4,9 +4,11 @@ pub mod config;
 pub mod debug_preview;
 pub mod dpi_probes;
 pub mod hwid;
+pub mod link;
 pub mod migrate;
 pub mod path_probe;
 pub mod prober;
+#[cfg(feature = "rooms")]
 pub mod rooms;
 pub mod rtt;
 pub mod signal;
