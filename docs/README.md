@@ -26,6 +26,7 @@ The same pages exist in English (`en/`) and Russian (`ru/`). They are published 
 | Domains, TLS and subscriptions / Домены, TLS и подписки | [tls.md](en/tls.md) | [tls.md](ru/tls.md) |
 | The client: modes, carriers, recovery / Клиент: режимы, транспорты, восстановление | [client.md](en/client.md) | [client.md](ru/client.md) |
 | The apps and server management over SSH / Приложения и управление сервером по SSH | [integrations.md](en/integrations.md) | [integrations.md](ru/integrations.md) |
+| ostp-tiny: a small client for routers and boards / ostp-tiny: небольшой клиент для роутеров и плат | [tiny.md](en/tiny.md) | [tiny.md](ru/tiny.md) |
 
 ## How it works / Как устроено
 
