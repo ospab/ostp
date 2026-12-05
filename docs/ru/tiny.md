@@ -112,9 +112,11 @@ journalctl -u ostp-tiny -f
 4. Задайте настройки в списке переменных окружения. `OSTP_LINK` — ссылка с ключом доступа, обращайтесь с ней как с секретом:
 
    ```
-   /container/envs/add name=ostp key=OSTP_LINK value="ostp://..."
-   /container/envs/add name=ostp key=OSTP_MODE value=tun
+   /container/envs/add list=ostp key=OSTP_LINK value="ostp://..."
+   /container/envs/add list=ostp key=OSTP_MODE value=tun
    ```
+
+   В RouterOS 7.20 и новее список задаётся параметром `list=`, в старых версиях — `name=`. Знак `?`, набранный в терминале, открывает подсказку, а не вводится: в ссылке пишите его как `\?`.
 
    Для режима proxy: `OSTP_MODE=proxy` и `OSTP_LISTEN=0.0.0.0:1088`.
 
