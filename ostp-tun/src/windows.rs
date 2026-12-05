@@ -37,8 +37,12 @@ static ROUTES: std::sync::Mutex<Option<BypassRoutes>> = std::sync::Mutex::new(No
 /// The TUN adapter's interface index while the tunnel is up (0: none).
 static TUN_IF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The tunnel's own address as the next hop of routes into it.
-const TUN_GATEWAY: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 1, 0, 1);
+/// Routes into the TUN are on-link (no next hop). With the tunnel's own
+/// address `10.1.0.1` as the next hop, Windows chose the source of a room
+/// packet from the next hop's network, `10.1.0.2`, not the room address the
+/// adapter also carries, and the server dropped every such packet as spoofed.
+/// On-link, the longest matching prefix wins: the room address.
+const ON_LINK: std::net::Ipv4Addr = std::net::Ipv4Addr::UNSPECIFIED;
 
 /// A route for `net`/`prefix` through the TUN, ahead of anything less specific.
 pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool {
@@ -48,7 +52,7 @@ pub(crate) fn route_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) -> bool 
     }
     let dest = windows_route::sys::network_of(net, prefix);
     let mask = windows_route::sys::prefix_mask(prefix);
-    match windows_route::sys::add_ipv4_route(dest, mask, TUN_GATEWAY, idx, 1) {
+    match windows_route::sys::add_ipv4_route(dest, mask, ON_LINK, idx, 1) {
         Ok(()) => true,
         Err(e) => {
             tracing::warn!("could not route {dest}/{prefix} into the tunnel: {e}");
@@ -96,7 +100,7 @@ pub(crate) fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
     }
     let dest = windows_route::sys::network_of(net, prefix);
     let mask = windows_route::sys::prefix_mask(prefix);
-    let _ = windows_route::sys::delete_ipv4_route(dest, mask, TUN_GATEWAY, idx);
+    let _ = windows_route::sys::delete_ipv4_route(dest, mask, ON_LINK, idx);
 }
 
 pub(crate) fn refresh_bypass_routes() -> bool {
