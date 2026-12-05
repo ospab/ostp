@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+## [0.5.1-alpha.5] - 2026-12-06
+
 ### Added
 - `ostp-tiny --exclude CIDR` (`OSTP_EXCLUDE`, separated by commas): addresses and networks kept out of the tunnel. As a gateway in TUN mode the client routed the answers to the LAN's hosts into the tunnel as well; excluding the LAN sends them back the way they came.
 
