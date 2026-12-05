@@ -57,6 +57,7 @@ ostp-tiny --help
 | `--mode tun\|proxy` | `OSTP_MODE` | default `tun` for a link; with `--config` the file's own setting unless given |
 | `--listen ADDR` | `OSTP_LISTEN` | the local proxy's `host:port` (default `127.0.0.1:1088`) |
 | `--config FILE` | `OSTP_CONFIG` | a client config (JSON, see [client-config.md](client-config.md)) instead of a link |
+| `--exclude CIDR` | `OSTP_EXCLUDE` | an address or network kept out of the tunnel; repeat the option, or separate by commas in the variable. A gateway must exclude the LAN it serves (see below) |
 | `--room NAME` | `OSTP_ROOM` | rooms build only; repeat the option, or separate names by commas in the variable |
 | `--nick NAME` | `OSTP_NICK` | rooms build only; the display name |
 
@@ -142,6 +143,8 @@ A routing table and a mangle rule (RouterOS 7). `192.168.88.0/24` is the LAN, `2
     passthrough=no src-address=192.168.88.0/24 dst-address=!203.0.113.10 \
     dst-address-type=!local in-interface-list=LAN
 ```
+
+In TUN mode the client routes everything in the container into the tunnel except the server. The answers to the LAN's hosts would then go into the tunnel too: exclude the LAN, `/container/envs/add list=ostp key=OSTP_EXCLUDE value=192.168.88.0/24`.
 
 To send only some hosts, narrow `src-address` (one host, or an address list). Traffic of the LAN to the router itself and to the server stays on the main table. If the server has several addresses, or the link uses a domain name that resolves to several, exclude each, for example with an address list in `dst-address-list=!ostp-server`. Add a `forward` firewall rule accepting traffic from the LAN to `br-ostp` and back if your filter drops by default.
 
