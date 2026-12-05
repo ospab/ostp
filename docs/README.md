@@ -50,5 +50,6 @@ The same pages exist in English (`en/`) and Russian (`ru/`). They are published 
 | Page | English | Русский |
 |---|---|---|
 | Release test checklist / Проверка перед выпуском | [testing.md](en/testing.md) | [testing.md](ru/testing.md) |
+| Design documentation to GOST 7.32-2017 (Russian only, draft) / Проектная документация по ГОСТ 7.32-2017 (черновик) | only in Russian | [gost/](ru/gost/README.md) |
 
 Also / Также: [CHANGELOG](../CHANGELOG.md) ([ru](../CHANGELOG.ru.md)), [CONTRIBUTING](../CONTRIBUTING.md) ([ru](../CONTRIBUTING.ru.md)), [SECURITY](../SECURITY.md) ([ru](../SECURITY.ru.md)).
