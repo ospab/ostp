@@ -337,6 +337,172 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # ostp-tiny: the small client for routers and boards. Linux only, static
+  # (musl), in the size profile `release-tiny`, in two variants: base and with
+  # the rooms plugin (a Cargo feature chosen here, nothing is loaded at run
+  # time). Each archive holds the binary, the systemd unit and an example env
+  # file. ARM is built with cross as for `ostp`.
+  publish-tiny:
+    name: ostp-tiny ${{ matrix.variant }} for ${{ matrix.target }}
+    needs: [check-and-test, resolve-channel]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-unknown-linux-musl
+          - armv7-unknown-linux-musleabihf
+          - x86_64-unknown-linux-musl
+        variant: [base, rooms]
+        include:
+          - target: aarch64-unknown-linux-musl
+            arch: arm64
+            use_cross: true
+          - target: armv7-unknown-linux-musleabihf
+            arch: armv7
+            use_cross: true
+          - target: x86_64-unknown-linux-musl
+            arch: amd64
+            use_cross: false
+          - variant: base
+            features: ""
+            prefix: ostp-tiny
+          - variant: rooms
+            features: "--features rooms"
+            prefix: ostp-tiny-rooms
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ !matrix.use_cross && matrix.target || '' }}
+
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-tiny-${{ matrix.target }}-${{ matrix.variant }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            cargo-tiny-${{ matrix.target }}-${{ matrix.variant }}-
+
+      - name: Install musl-tools
+        if: ${{ !matrix.use_cross }}
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Build (native)
+        if: ${{ !matrix.use_cross }}
+        run: cargo build --profile release-tiny --target ${{ matrix.target }} -p ostp-tiny ${{ matrix.features }}
+
+      - name: Restore cross binary cache
+        if: ${{ matrix.use_cross }}
+        id: cross-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cross
+          key: cross-bin-${{ runner.os }}-v1
+
+      - name: Install cross (if not cached)
+        if: ${{ matrix.use_cross && steps.cross-cache.outputs.cache-hit != 'true' }}
+        # See the same step of publish-release-matrix.
+        run: RUSTFLAGS="--cap-lints=warn" cargo install cross --git https://github.com/cross-rs/cross.git --locked
+
+      - name: Build (cross)
+        if: ${{ matrix.use_cross }}
+        run: cross build --profile release-tiny --target ${{ matrix.target }} -p ostp-tiny ${{ matrix.features }}
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          out="${{ matrix.prefix }}-linux-${{ matrix.arch }}"
+          mkdir "$out"
+          cp "target/${{ matrix.target }}/release-tiny/ostp-tiny" "$out/"
+          cp ostp-tiny/packaging/ostp-tiny.service ostp-tiny/packaging/ostp-tiny.env.example "$out/"
+          tar -czf "$out.tar.gz" "$out"
+          echo "${{ matrix.prefix }} ${{ matrix.target }}: $(stat -c %s "$out/ostp-tiny") bytes"
+          # The MikroTik image is made from the base binary of the same target.
+          if [ "${{ matrix.variant }}" = "base" ]; then
+            mkdir -p tiny-bin
+            cp "$out/ostp-tiny" "tiny-bin/ostp-tiny-${{ matrix.arch }}"
+          fi
+
+      - name: Keep the binary for the container image
+        if: ${{ matrix.variant == 'base' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: tiny-bin-${{ matrix.arch }}
+          path: tiny-bin/ostp-tiny-${{ matrix.arch }}
+          retention-days: 1
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-channel.outputs.tag_name }}
+          prerelease: ${{ needs.resolve-channel.outputs.prerelease }}
+          files: ${{ matrix.prefix }}-linux-${{ matrix.arch }}.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The MikroTik container images: `FROM scratch` with the static binary, one
+  # docker archive per architecture (RouterOS imports a single architecture).
+  publish-tiny-images:
+    name: ostp-tiny image for MikroTik (${{ matrix.mikrotik }})
+    needs: [publish-tiny, resolve-channel]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            platform: linux/arm64
+            mikrotik: arm64
+          - arch: armv7
+            platform: linux/arm/v7
+            mikrotik: arm
+          - arch: amd64
+            platform: linux/amd64
+            mikrotik: amd64
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: tiny-bin-${{ matrix.arch }}
+          path: tiny-bin
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the image archive
+        run: |
+          set -euo pipefail
+          ctx=tiny-ctx
+          mkdir "$ctx"
+          cp "tiny-bin/ostp-tiny-${{ matrix.arch }}" "$ctx/ostp-tiny"
+          chmod 755 "$ctx/ostp-tiny"
+          docker buildx build \
+            --platform ${{ matrix.platform }} \
+            --file ostp-tiny/packaging/Dockerfile \
+            --tag ostp-tiny:${{ needs.resolve-channel.outputs.tag_name }} \
+            --output type=docker,dest=ostp-tiny-mikrotik-${{ matrix.mikrotik }}.tar \
+            "$ctx"
+          ls -l ostp-tiny-mikrotik-${{ matrix.mikrotik }}.tar
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-channel.outputs.tag_name }}
+          prerelease: ${{ needs.resolve-channel.outputs.prerelease }}
+          files: ostp-tiny-mikrotik-${{ matrix.mikrotik }}.tar
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   build-windows-gui:
     name: Build Windows GUI (Tauri) - ${{ matrix.arch }}
     needs: [check-and-test, resolve-channel]

@@ -437,10 +437,17 @@ pub struct Bridge {
     room_session: Option<usize>,
 }
 
+/// What `run` waits on for the rooms. Without the `rooms` feature nothing ever arrives.
+#[cfg(not(feature = "rooms"))]
+struct RoomRx {
+    uplink: (),
+    cmds: (),
+}
+
 /// The next packet of a program for the room (never, without the `rooms` feature).
 #[cfg(feature = "rooms")]
-async fn recv_room_packet(rx: &mut crate::rooms::RoomRx) -> Option<Vec<u8>> {
-    rx.uplink.recv().await
+async fn recv_room_packet(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) -> Option<Vec<u8>> {
+    rx.recv().await
 }
 #[cfg(not(feature = "rooms"))]
 async fn recv_room_packet(_: &mut ()) -> Option<Vec<u8>> {
@@ -449,8 +456,8 @@ async fn recv_room_packet(_: &mut ()) -> Option<Vec<u8>> {
 
 /// The next request of an app to the rooms (never, without the `rooms` feature).
 #[cfg(feature = "rooms")]
-async fn recv_room_request(rx: &mut crate::rooms::RoomRx) -> Option<(u64, crate::rooms::RoomRequest)> {
-    rx.cmds.recv().await
+async fn recv_room_request(rx: &mut tokio::sync::mpsc::UnboundedReceiver<(u64, crate::rooms::RoomRequest)>) -> Option<(u64, crate::rooms::RoomRequest)> {
+    rx.recv().await
 }
 #[cfg(not(feature = "rooms"))]
 async fn recv_room_request(_: &mut ()) -> Option<(u64, ())> {
@@ -551,7 +558,7 @@ impl Bridge {
         let mut room_rx = self.room_rx.take().expect("the bridge runs once");
         // Without rooms nothing ever arrives: the two branches below wait forever.
         #[cfg(not(feature = "rooms"))]
-        let mut room_rx = ();
+        let mut room_rx = RoomRx { uplink: (), cmds: () };
         let mut metrics_tick = interval(Duration::from_millis(500));
         let mut keepalive_tick = interval(Duration::from_secs(self.keepalive_interval_sec.clamp(1, 3600)));
         let mut retransmit_tick = interval(Duration::from_millis(10));
@@ -643,7 +650,7 @@ impl Bridge {
                     self.handle_inbound_udp(udp_msg, &tx, &proxy_tx).await;
                 }
                 // A program's IP packet for the room, taken from the TUN.
-                packet = recv_room_packet(&mut room_rx), if live => {
+                packet = recv_room_packet(&mut room_rx.uplink), if live => {
                     #[cfg(feature = "rooms")]
                     if let Some(packet) = packet {
                         self.send_room_packet(packet).await;
@@ -652,7 +659,7 @@ impl Bridge {
                     let _ = packet;
                 }
                 // An app asks something of the rooms.
-                ask = recv_room_request(&mut room_rx) => {
+                ask = recv_room_request(&mut room_rx.cmds) => {
                     #[cfg(feature = "rooms")]
                     if let Some((id, req)) = ask {
                         let outs = self.rooms.on_request(id, req);
