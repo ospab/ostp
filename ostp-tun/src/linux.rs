@@ -6,6 +6,13 @@ use std::process::Command;
 /// default route whatever metric the DHCP client gave it.
 const TUN_DEFAULT_METRIC: &str = "1";
 
+/// The two halves of the IPv4 space, routed through the TUN as well. A default
+/// route of metric 0 (a container's, `default via 172.17.0.1`, as RouterOS sets
+/// it) still beat the TUN's metric 1, and every packet went around the tunnel.
+/// A /1 is more specific than any default route, whatever its metric, and less
+/// specific than the server's /32 and the bypass routes.
+const IPV4_HALVES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
+
 struct LinuxRouteGuard {
     server_ip: String,
     bypass_routes: Vec<String>,
@@ -127,6 +134,9 @@ pub(crate) fn unroute_through_tunnel(net: std::net::Ipv4Addr, prefix: u8) {
 impl Drop for LinuxRouteGuard {
     fn drop(&mut self) {
         let _ = Command::new("ip").args(["route", "del", "default", "dev", "ostp_tun"]).output();
+        for half in IPV4_HALVES {
+            let _ = Command::new("ip").args(["route", "del", half, "dev", "ostp_tun"]).output();
+        }
         if self.ipv6 {
             for prefix in crate::IPV6_HALVES {
                 let _ = Command::new("ip").args(["-6", "route", "del", prefix, "dev", "ostp_tun"]).output();
@@ -205,6 +215,10 @@ pub async fn create(opts: OstpTunOptions) -> Result<OstpTunInterface> {
 
     ip(&["route", "replace", "default", "dev", "ostp_tun", "metric", TUN_DEFAULT_METRIC])
         .map_err(|e| anyhow!("cannot add the default route via the TUN: {e}"))?;
+    for half in IPV4_HALVES {
+        ip(&["route", "replace", half, "dev", "ostp_tun", "metric", TUN_DEFAULT_METRIC])
+            .map_err(|e| anyhow!("cannot route {half} via the TUN: {e}"))?;
+    }
 
     if opts.kill_switch {
         tracing::info!("Kill Switch: deleting original default route to prevent leakage.");
