@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+## [0.5.1-alpha.4] - 2026-12-05
+
 ### Added
 - `ostp-tiny`: a separate small client for weak devices (MikroTik RouterOS 7 containers, OpenStick and other Linux ARM boards). Client only: a TUN gateway (default) or a local SOCKS5/HTTP proxy (`--mode tun|proxy`, `--listen`), every carrier the client has, an `ostp://` link or an `https://` subscription URL (its first link), or a client config file (`--config`). `ostp-tiny connect` reads every option from an environment variable too (`OSTP_LINK`, `OSTP_MODE`, `OSTP_LISTEN`, `OSTP_CONFIG`, `OSTP_ROOM`, `OSTP_NICK`), as RouterOS container settings need; logs go to stdout. Optional parts are Cargo features chosen at build time, nothing is loaded at run time; the first is `rooms` (`--room`, `--nick`). Built with the new profile `release-tiny` (size, fat LTO, stripped, abort on panic). Releases carry `ostp-tiny-linux-<arm64|armv7|amd64>.tar.gz` and `ostp-tiny-rooms-linux-<arm64|armv7|amd64>.tar.gz` (the binary, a systemd unit, an example env file) and the MikroTik container images `ostp-tiny-mikrotik-<arm64|arm|amd64>.tar`. See [docs/en/tiny.md](docs/en/tiny.md). Not checked on a real MikroTik or on ARM hardware: whether `/dev/net/tun` and forwarding work inside a RouterOS container, and the container image.
 - `ostp-client` has a `rooms` feature (on by default, so nothing changes for the apps and `ostp`). Built without it, the client does not announce the rooms feature and ignores room frames, as for a server with no rooms; the wire is unchanged.
