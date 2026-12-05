@@ -18,7 +18,7 @@
 | № | Проверка | Ожидается | Приоритет |
 |---|---|---|---|
 | A-01 | Задача CI *Tests (Linux)*: `cargo test -p ostp-core -p ostp-client -p ostp-server -p ostp -p ostp-ssh -p ostp-jni` (включает CLI и его шаблоны nginx/apache/caddy, тесты провода в `ostp/tests` и проверку, что у каждой `external fun` в Kotlin есть экспорт JNI) | все тесты зелёные | P1 |
-| A-02 | Задача CI *Tests and binary (Windows x64)*: `cargo test -p ostp-core -p ostp-client -p ostp-server -p ostp -p ostp-tun`, бэкенд десктопного приложения и его помощник `ostpd` компилируются | все зелёные | P1 |
+| A-02 | Задачи CI *Tests (Windows x64)*, *Desktop app and helper check (Windows x64)* и *Binary (Windows x64)*: `cargo test -p ostp-core -p ostp-client -p ostp-server -p ostp -p ostp-tun`, бэкенд десктопного приложения и его помощник `ostpd` компилируются | все зелёные | P1 |
 | A-03 | Задача CI *Linux binary (x86_64, musl)* собирает `ostp` и запускает `ostp --version` | зелёная | P1 |
 | A-04 | Задача CI *Apps (checks and tests)*: `node --check` для каждого `ostp-gui/src/*.js`, `node --test ostp-gui/test/*.test.mjs`, `flutter analyze --no-fatal-infos`, `flutter test` (включает первый запуск и экраны сервера на экране телефона, тесты закрепления ключа и ключа сервера) | зелёная, без ошибок переполнения | P1 |
 | A-05 | `sudo cargo test -p ostp-ssh --test sshd -- --ignored --test-threads=1` на одноразовой машине с sshd (с `OSTP_BIN=target/debug/ostp` для теста менеджера) | зелёный: вход по ключу и паролю, sudo, отказ при смене ключа хоста, проброс порта, `ostp manage` по SSH | P2 |

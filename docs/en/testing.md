@@ -18,7 +18,7 @@ Builds and tests run on GitHub Actions, not on the developer's machine (`.github
 | # | Check | Expected | Prio |
 |---|---|---|---|
 | A-01 | CI job *Tests (Linux)*: `cargo test -p ostp-core -p ostp-client -p ostp-server -p ostp -p ostp-ssh -p ostp-jni` (includes the CLI and its nginx/apache/caddy templates, the wire tests in `ostp/tests`, and that every Kotlin `external fun` has a JNI export) | all green | P1 |
-| A-02 | CI job *Tests and binary (Windows x64)*: `cargo test -p ostp-core -p ostp-client -p ostp-server -p ostp -p ostp-tun`, the desktop app's backend and its helper `ostpd` compile | all green | P1 |
+| A-02 | CI jobs *Tests (Windows x64)*, *Desktop app and helper check (Windows x64)* and *Binary (Windows x64)*: `cargo test -p ostp-core -p ostp-client -p ostp-server -p ostp -p ostp-tun`, the desktop app's backend and its helper `ostpd` compile | all green | P1 |
 | A-03 | CI job *Linux binary (x86_64, musl)* builds `ostp` and runs `ostp --version` | green | P1 |
 | A-04 | CI job *Apps (checks and tests)*: `node --check` on every `ostp-gui/src/*.js`, `node --test ostp-gui/test/*.test.mjs`, `flutter analyze --no-fatal-infos`, `flutter test` (includes the first-run and server screens on a phone-sized view, the key-pin and server-key tests) | green, no overflow errors | P1 |
 | A-05 | `sudo cargo test -p ostp-ssh --test sshd -- --ignored --test-threads=1` on a throwaway machine with sshd (with `OSTP_BIN=target/debug/ostp` for the manager test) | green: key and password sign-in, sudo, host-key change refused, port forward, `ostp manage` over SSH | P2 |

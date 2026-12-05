@@ -142,31 +142,60 @@ jobs:
           retention-days: 14
 
   # Windows has its own code paths (TUN through wintun and netsh, socket
-  # errors such as 10054) that the Linux run never touches.
+  # errors such as 10054) that the Linux run never touches. Three jobs side by
+  # side instead of one in a row: the tests, the desktop app check and the
+  # release binary each took minutes. rust-cache keeps the dependencies only,
+  # per job, and survives a Cargo.lock change (the old key did not).
   windows:
-    name: Tests and binary (Windows x64)
+    name: Tests (Windows x64)
     runs-on: windows-latest
+    env:
+      # No debug info in test builds: linking it is most of a Windows test build.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Cargo cache
-        uses: actions/cache@v4
+      - uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ci-win-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ci-win-
+          shared-key: ci-win-test
       - name: cargo test
         run: cargo test -p ostp-core -p ostp-client -p ostp-server -p ostp -p ostp-tun
-      # The desktop app's backend and its privileged helper are built only by
-      # the release otherwise: a compile error there showed up at release time.
-      - name: Desktop app and helper (compile check)
+
+  # The desktop app's backend and its privileged helper are built only by the
+  # release otherwise: a compile error there showed up at release time.
+  windows-apps:
+    name: Desktop app and helper check (Windows x64)
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-win-apps
+          workspaces: |
+            . -> target
+            ostp-gui/src-tauri -> target
+      - name: cargo check
         run: |
           cargo check -p ostpd
           cargo check --manifest-path ostp-gui/src-tauri/Cargo.toml
+
+  windows-binary:
+    name: Binary (Windows x64)
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-win-release
       - name: Build
         run: cargo build --release --bin ostp
       - name: wintun.dll
