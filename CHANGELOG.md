@@ -13,6 +13,7 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 - `ostp-client` has a `rooms` feature (on by default, so nothing changes for the apps and `ostp`). Built without it, the client does not announce the rooms feature and ignores room frames, as for a server with no rooms; the wire is unchanged.
 
 ### Changed
+- CI: the Windows job ran the tests, the desktop app check and a release build one after another (about 12 minutes whenever `Cargo.lock` changed, as its cache key did not survive that). They are now three jobs side by side, each with a dependency cache that survives a `Cargo.lock` change, and Windows test builds carry no debug info.
 - Reading a share link into a client config (`parse_ostp_link`) moved from the `ostp` command into `ostp-client`, so `ostp` and `ostp-tiny` share one implementation. Behaviour is the same.
 
 ## [0.5.1-alpha.3] - 2026-12-05
