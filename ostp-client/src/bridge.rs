@@ -1683,7 +1683,7 @@ impl Bridge {
 
         // The system proxy is for proxy mode; in TUN mode the TUN device
         // carries the traffic and setting it too hides a TUN that never came up.
-        if self.mode != "tun" && self.proxy_guard.is_none() {
+        if self.mode != "tun" && self.proxy_guard.is_none() && crate::sysproxy::system_proxy_allowed() {
             let sys_proxy_addr = self.proxy_addr.replace("0.0.0.0:", "127.0.0.1:");
             self.proxy_guard = Some(crate::sysproxy::SystemProxyGuard::enable(&sys_proxy_addr));
             // Enabling resets the bypass list; put the exclusions back.
