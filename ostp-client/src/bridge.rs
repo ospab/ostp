@@ -425,13 +425,36 @@ pub struct Bridge {
     /// The pieces of a `ServerInfo` being received.
     info_pieces: ostp_core::relay::ServerInfoAssembler,
     /// The rooms (see `crate::rooms`): nothing is joined unless the user asks.
+    #[cfg(feature = "rooms")]
     rooms: crate::rooms::RoomClient,
     /// Packets from the TUN for the room and requests of an app. Taken by
     /// `run`, which waits on them.
+    #[cfg(feature = "rooms")]
     room_rx: Option<crate::rooms::RoomRx>,
     /// The session whose server announced FEATURE_ROOMS and carries the room
     /// streams, since the sessions were set up.
+    #[cfg(feature = "rooms")]
     room_session: Option<usize>,
+}
+
+/// The next packet of a program for the room (never, without the `rooms` feature).
+#[cfg(feature = "rooms")]
+async fn recv_room_packet(rx: &mut crate::rooms::RoomRx) -> Option<Vec<u8>> {
+    rx.uplink.recv().await
+}
+#[cfg(not(feature = "rooms"))]
+async fn recv_room_packet(_: &mut ()) -> Option<Vec<u8>> {
+    std::future::pending().await
+}
+
+/// The next request of an app to the rooms (never, without the `rooms` feature).
+#[cfg(feature = "rooms")]
+async fn recv_room_request(rx: &mut crate::rooms::RoomRx) -> Option<(u64, crate::rooms::RoomRequest)> {
+    rx.cmds.recv().await
+}
+#[cfg(not(feature = "rooms"))]
+async fn recv_room_request(_: &mut ()) -> Option<(u64, ())> {
+    std::future::pending().await
 }
 
 /// Proxy events the loop takes off the channel while the window is full, to
@@ -446,6 +469,7 @@ impl Bridge {
         // Fail at start, not at the first handshake, on a damaged key.
         config.ostp.server_public_key()?;
         ostp_core::logpriv::set_privacy(config.privacy());
+        #[cfg(feature = "rooms")]
         let (rooms, room_rx) = crate::rooms::RoomClient::new(&config.rooms, config.room_nick.as_deref(), config.mode == "tun");
         Ok(Self {
             debug: config.privacy() == ostp_core::logpriv::Privacy::Debug,
@@ -500,13 +524,17 @@ impl Bridge {
             restart_deadline: None,
             info_session: None,
             info_pieces: Default::default(),
+            #[cfg(feature = "rooms")]
             rooms,
+            #[cfg(feature = "rooms")]
             room_rx: Some(room_rx),
+            #[cfg(feature = "rooms")]
             room_session: None,
         })
     }
 
     /// The rooms of this run and where they stand (for an app or a test).
+    #[cfg(feature = "rooms")]
     pub fn rooms(&self) -> crate::rooms::RoomsHandle {
         self.rooms.handle()
     }
@@ -519,7 +547,11 @@ impl Bridge {
         mut proxy_rx: mpsc::Receiver<ProxyEvent>,
         proxy_tx: mpsc::UnboundedSender<(u32, ProxyToClientMsg)>,
     ) -> Result<()> {
+        #[cfg(feature = "rooms")]
         let mut room_rx = self.room_rx.take().expect("the bridge runs once");
+        // Without rooms nothing ever arrives: the two branches below wait forever.
+        #[cfg(not(feature = "rooms"))]
+        let mut room_rx = ();
         let mut metrics_tick = interval(Duration::from_millis(500));
         let mut keepalive_tick = interval(Duration::from_secs(self.keepalive_interval_sec.clamp(1, 3600)));
         let mut retransmit_tick = interval(Duration::from_millis(10));
@@ -611,17 +643,23 @@ impl Bridge {
                     self.handle_inbound_udp(udp_msg, &tx, &proxy_tx).await;
                 }
                 // A program's IP packet for the room, taken from the TUN.
-                packet = room_rx.uplink.recv(), if live => {
+                packet = recv_room_packet(&mut room_rx), if live => {
+                    #[cfg(feature = "rooms")]
                     if let Some(packet) = packet {
                         self.send_room_packet(packet).await;
                     }
+                    #[cfg(not(feature = "rooms"))]
+                    let _ = packet;
                 }
                 // An app asks something of the rooms.
-                ask = room_rx.cmds.recv() => {
+                ask = recv_room_request(&mut room_rx) => {
+                    #[cfg(feature = "rooms")]
                     if let Some((id, req)) = ask {
                         let outs = self.rooms.on_request(id, req);
                         self.run_room_outs(outs, &tx).await;
                     }
+                    #[cfg(not(feature = "rooms"))]
+                    let _ = ask;
                 }
                 cmd = bridge_rx.recv() => {
                     if !self.handle_bridge_cmd(cmd, &mut bridge_rx, &tx, &proxy_tx).await {
@@ -719,6 +757,7 @@ impl Bridge {
                         let _ = proxy_tx.send((local, ProxyToClientMsg::UdpData(target, Bytes::from(data))));
                     }
                 }
+                #[cfg(feature = "rooms")]
                 Ok(RelayMessage::RoomPacket(packet)) => {
                     if self.by_wire.get(&(session_index, wire_stream_id)).is_some_and(|l| crate::rooms::is_room_local(*l)) {
                         self.rooms.packet_from_server(packet);
@@ -824,6 +863,7 @@ impl Bridge {
             }
             // Whether the server has rooms: said once per setup, by the first
             // session that answers. The room stream, and the requests, go on it.
+            #[cfg(feature = "rooms")]
             if self.room_session.is_none() {
                 self.room_session = Some(session_index);
                 let outs = self.rooms.on_features(bits & ostp_core::relay::FEATURE_ROOMS != 0);
@@ -849,6 +889,7 @@ impl Bridge {
             return;
         }
         // A room's document on the control stream (a list, an answer).
+        #[cfg(feature = "rooms")]
         if let RelayMessage::RoomEvent { more, ref chunk } = relay_msg {
             if wire_stream_id == 0 && Some(session_index) == self.room_session {
                 let (outs, line) = self.rooms.on_event(false, more, chunk);
@@ -863,6 +904,7 @@ impl Bridge {
             return;
         };
         // A room stream belongs to the rooms, not to a local program.
+        #[cfg(feature = "rooms")]
         if crate::rooms::is_room_local(local) {
             self.on_room_message(relay_msg, tx).await;
             return;
@@ -930,6 +972,7 @@ impl Bridge {
     }
 
     /// What the server sent on the room stream.
+    #[cfg(feature = "rooms")]
     async fn on_room_message(&mut self, msg: RelayMessage, tx: &mpsc::Sender<UiEvent>) {
         let (outs, line) = match msg {
             RelayMessage::RoomEvent { more, chunk } => self.rooms.on_event(true, more, &chunk),
@@ -946,6 +989,7 @@ impl Bridge {
         self.finish_room(outs, line, tx).await;
     }
 
+    #[cfg(feature = "rooms")]
     async fn finish_room(&mut self, outs: Vec<crate::rooms::Out>, line: Option<String>, tx: &mpsc::Sender<UiEvent>) {
         if let Some(line) = line {
             let _ = tx.send(UiEvent::Log(line)).await;
@@ -955,6 +999,7 @@ impl Bridge {
 
     /// Does what the rooms asked for: open the room stream, send on it or on
     /// the control stream, close it.
+    #[cfg(feature = "rooms")]
     async fn run_room_outs(&mut self, outs: Vec<crate::rooms::Out>, tx: &mpsc::Sender<UiEvent>) {
         use crate::rooms::{Out, ROOM_LOCAL};
         let mut queue: std::collections::VecDeque<Out> = outs.into();
@@ -984,6 +1029,7 @@ impl Bridge {
     }
 
     /// A program's packet for the room, from the TUN: a datagram on the room stream.
+    #[cfg(feature = "rooms")]
     async fn send_room_packet(&mut self, packet: Vec<u8>) {
         // Nobody is told of a failure to pack one packet of a game's traffic.
         let (tx, _rx) = mpsc::channel(1);
@@ -991,6 +1037,7 @@ impl Bridge {
     }
 
     /// Sends a message on the control stream of the session that carries the rooms.
+    #[cfg(feature = "rooms")]
     async fn send_control(&mut self, msg: RelayMessage) {
         let Some(index) = self.room_session else { return };
         let Some(session) = self.sessions.get_mut(index) else { return };
@@ -1003,6 +1050,7 @@ impl Bridge {
 
     /// Sends one message on the stream of `local`: as a datagram in v6 when it
     /// is one (UDP is neither ordered nor resent), otherwise in the stream.
+    #[cfg(feature = "rooms")]
     async fn send_on_route(&mut self, local: u32, msg: RelayMessage, datagram: bool, tx: &mpsc::Sender<UiEvent>) {
         let Some(route) = self.routes.get(&local) else { return };
         let (index, stream_id, v6) = (route.session, route.wire, route.v6);
@@ -1056,8 +1104,11 @@ impl Bridge {
     fn clear_routes(&mut self) {
         // The room streams went with the routes; they are asked for again with
         // the next session.
-        self.rooms.link_lost();
-        self.room_session = None;
+        #[cfg(feature = "rooms")]
+        {
+            self.rooms.link_lost();
+            self.room_session = None;
+        }
         self.routes.clear();
         self.by_wire.clear();
         self.pending_resets.clear();
@@ -1661,11 +1712,18 @@ impl Bridge {
         use ostp_core::relay::{FEATURE_FLOW_CONTROL, FEATURE_SERVER_INFO};
         self.info_session = None;
         self.info_pieces = Default::default();
-        self.room_session = None;
+        #[cfg(feature = "rooms")]
+        {
+            self.room_session = None;
+        }
         crate::app::set_server_info_supported(false);
         // The rooms bit is always announced: a server that has rooms answers it
         // (inside the tunnel), one that has none does not.
+        // Without the `rooms` feature it is not announced and room frames are ignored.
+        #[cfg(feature = "rooms")]
         let rooms = ostp_core::relay::FEATURE_ROOMS;
+        #[cfg(not(feature = "rooms"))]
+        let rooms = 0;
         for session in self.sessions.iter_mut() {
             let bits = rooms | if session.machine.is_v6() { FEATURE_SERVER_INFO } else { FEATURE_FLOW_CONTROL | FEATURE_SERVER_INFO };
             let payload = Bytes::from(RelayMessage::Features(bits).encode());

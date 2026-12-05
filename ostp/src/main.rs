@@ -286,36 +286,6 @@ fn existing_send_hwid(path: &Path) -> bool {
     }
 }
 
-fn parse_ostp_link(link: &str) -> Result<ClientConfig> {
-    let l = ostp_core::share_link::ShareLink::parse(link)?;
-    Ok(ClientConfig {
-        server: l.server(),
-        access_key: l.key.clone(),
-        server_pk: l.pk.as_ref().map(ostp_core::server_key::encode_key),
-        mtu: None,
-        carrier: Some(link_carrier(&l)),
-        transport: None,
-        socks5_bind: Some("127.0.0.1:1088".to_string()),
-        tun: Some(TunConfig {
-            enable: l.tun,
-            wintun_path: Some("./wintun.dll".to_string()),
-            ipv4_address: Some("10.1.0.2/24".to_string()),
-            dns: l.dns.clone(),
-            stack: None,
-            kill_switch: Some(false),
-        }),
-
-        debug: Some(false),
-        log: None,
-        exclude: None,
-        mux: None,
-        send_hwid: None,
-        rooms: None,
-        room_nick: None,
-        gui: None,
-    })
-}
-
 /// Links for one key: over TLS on the domain when that is set up, and UDP.
 fn share_links_for(
     server_cfg: &ostp_client::config::ServerConfig,
@@ -560,18 +530,6 @@ fn qr_browser(clients: &[QrClient]) -> Result<()> {
     Ok(())
 }
 
-/// The carrier section a link describes (`type=` of the link is the carrier).
-fn link_carrier(l: &ostp_core::share_link::ShareLink) -> TransportConfigRaw {
-    TransportConfigRaw {
-        mode: Some(l.transport.as_str().to_string()),
-        tls: l.tls.then_some(true),
-        tls_sni: l.sni.clone(),
-        tls_insecure: l.insecure.then_some(true),
-        ws_path: l.path.clone(),
-        ..Default::default()
-    }
-}
-
 fn generate_secure_key(format_type: &str) -> String {
     match format_type.to_lowercase().as_str() {
         "base64" => ostp_core::keys::access_key_base64(),
@@ -633,9 +591,10 @@ fn resolve_tls_settings(
 
 // `ClientConfig` here is the on-disk shape; `ostp_client::config::ClientConfig` is the runtime one.
 use ostp_client::config::{
-    AppMode, ClientFileConfig as ClientConfig, MuxConfig, TransportConfigRaw, TunConfig,
-    UnifiedConfig,
+    AppMode, ClientFileConfig as ClientConfig, MuxConfig, TransportConfigRaw, UnifiedConfig,
 };
+// The link parsing is shared with `ostp-tiny`.
+use ostp_client::link::{link_carrier, parse_ostp_link};
 
 #[tokio::main]
 async fn main() -> Result<()> {
