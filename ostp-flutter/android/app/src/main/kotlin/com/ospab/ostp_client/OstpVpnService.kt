@@ -65,6 +65,31 @@ class OstpVpnService : VpnService() {
             if (everUp) zeroForMs >= CORE_GONE_AFTER_UP_MS else sinceStartMs >= CORE_SILENT_AT_START_MS
     }
 
+    // At most one extra recovery signal per outage after a successful connection.
+    class Recovery {
+        private var connected = false
+        private var since: Long? = null
+
+        fun sample(state: Int, now: Long, available: Boolean): Boolean {
+            if (state == 2) {
+                connected = true
+                since = null
+            } else if (state == 1 && connected) {
+                val start = since ?: now.also { since = it }
+                if (available && now - start >= 30_000L) {
+                    connected = false
+                    return true
+                }
+            } else {
+                since = null
+            }
+            return false
+        }
+    }
+
+    private var recovery = Recovery()
+    private var blocked = false
+
     // Reads the core's state off the main thread (the JNI call takes the core's lock).
     private var watcher: java.util.concurrent.ScheduledExecutorService? = null
     // Main-thread only: what the watcher has seen of the current tunnel.
@@ -263,8 +288,9 @@ class OstpVpnService : VpnService() {
             val cb = object : android.net.ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: android.net.Network) {
                     mainHandler.post {
-                        if (networkCallback == null || isVpn(cm, network)) return@post
+                        if (networkCallback !== this || isVpn(cm, network)) return@post
                         if (network == currentNetwork) return@post
+                        blocked = false
                         currentNetwork = network
                         currentAddresses = addressesOf(cm, network)
                         applyUnderlying(network)
@@ -272,9 +298,17 @@ class OstpVpnService : VpnService() {
                     }
                 }
 
+                override fun onBlockedStatusChanged(network: android.net.Network, isBlocked: Boolean) {
+                    mainHandler.post {
+                        if (networkCallback !== this || network != currentNetwork || blocked == isBlocked) return@post
+                        blocked = isBlocked
+                        if (blocked) mainHandler.removeCallbacks(notifyRust) else scheduleNotify()
+                    }
+                }
+
                 override fun onLost(network: android.net.Network) {
                     mainHandler.post {
-                        if (networkCallback == null || network != currentNetwork) return@post
+                        if (networkCallback !== this || network != currentNetwork) return@post
                         // Nothing to reconnect to yet: the next onAvailable signals the core.
                         currentNetwork = null
                         currentAddresses = emptySet()
@@ -285,7 +319,7 @@ class OstpVpnService : VpnService() {
 
                 override fun onLinkPropertiesChanged(network: android.net.Network, lp: android.net.LinkProperties) {
                     mainHandler.post {
-                        if (networkCallback == null || network != currentNetwork) return@post
+                        if (networkCallback !== this || network != currentNetwork) return@post
                         val addrs = lp.linkAddresses.map { it.address }.toSet()
                         if (addrs == currentAddresses) return@post
                         currentAddresses = addrs
@@ -317,11 +351,13 @@ class OstpVpnService : VpnService() {
 
     // A SIM switch delivers several callbacks within a second; one signal after they settle.
     private fun scheduleNotify() {
+        if (blocked) return
         mainHandler.removeCallbacks(notifyRust)
         mainHandler.postDelayed(notifyRust, 800)
     }
 
     private fun unregisterNetworkCallback() {
+        blocked = false
         mainHandler.removeCallbacks(notifyRust)
         try {
             networkCallback?.let {
@@ -532,6 +568,7 @@ class OstpVpnService : VpnService() {
     private fun startWatcher() {
         stopWatcher()
         watchStartedAt = android.os.SystemClock.elapsedRealtime()
+        recovery = Recovery()
         coreEverUp = false
         zeroSince = 0L
         val ex = java.util.concurrent.Executors.newSingleThreadScheduledExecutor()
@@ -560,6 +597,11 @@ class OstpVpnService : VpnService() {
         // A reading from a watcher already stopped (the tunnel ended or restarted) is dropped.
         if (from !== watcher || !isRunning) return
         val now = android.os.SystemClock.elapsedRealtime()
+        if (recovery.sample(state, now, currentNetwork != null && !blocked)) {
+            mainHandler.removeCallbacks(notifyRust)
+            OstpClientSdk.notifyNetworkChanged()
+            runCatching { OstpClientSdk.addLog("Android: reconnect pending for 30s, requesting path recovery") }
+        }
         if (state != 0) {
             coreEverUp = true
             zeroSince = 0L

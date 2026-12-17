@@ -33,6 +33,22 @@ class TileStateTest {
     }
 
     @Test
+    fun recoveryOnlyOncePerOutage() {
+        val recovery = OstpVpnService.Recovery()
+        assertFalse(recovery.sample(1, 0, true))
+        assertFalse(recovery.sample(1, 40000, true))
+        assertFalse(recovery.sample(2, 41000, true))
+        assertFalse(recovery.sample(1, 42000, true))
+        assertFalse(recovery.sample(1, 71999, true))
+        assertFalse(recovery.sample(1, 72000, false))
+        assertTrue(recovery.sample(1, 73000, true))
+        assertFalse(recovery.sample(1, 110000, true))
+        assertFalse(recovery.sample(2, 111000, true))
+        assertFalse(recovery.sample(1, 112000, true))
+        assertTrue(recovery.sample(1, 142000, true))
+    }
+
+    @Test
     fun coreGoneAfterBeingUp() {
         assertFalse(OstpVpnService.coreGone(everUp = true, zeroForMs = 0, sinceStartMs = 60_000))
         assertFalse(OstpVpnService.coreGone(everUp = true, zeroForMs = OstpVpnService.CORE_GONE_AFTER_UP_MS - 1, sinceStartMs = 60_000))
