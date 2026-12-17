@@ -291,6 +291,7 @@ async fn a_tunnel_that_never_came_up_refuses_connections() {
     let r = connect_target(&t.tcp.to_string(), Some(&ob), None, false, None).await;
     let e = r.err().expect("the connection must fail").to_string();
     assert!(e.contains("SOCKS5 connect failed"), "the proxy refused: {e}");
+    assert!(e.contains("direct retry blocked by outbound proxy policy"), "{e}");
     assert_eq!(t.accepted.load(Ordering::SeqCst), 0);
     assert!(!warp.tunnel.is_up());
     drop(warp);

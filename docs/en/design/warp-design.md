@@ -23,6 +23,8 @@ The official `warp-cli` in proxy mode did not work for this: in the operator's t
 - **No direct fallback.** In `--all` mode, with the tunnel down, a connection fails; it does not go out directly. The TCP and UDP paths of `outbound` already refuse to send directly when a rule asks for the proxy; the resolver's own upstream queries and list downloads get the same rule.
 - **DNS.** Names are resolved inside the tunnel (SOCKS5 with a domain, `socks5h` style), never by the server's own resolver. The server's DNS lists and DoH upstreams use the same proxy; today that fails with `unsupported scheme socks5h` because `ostp-dns` is built without reqwest's `socks` feature, which is fixed first.
 - **IPv6.** WARP gives the device an IPv6 address too; destinations with only IPv6 go through it. With the tunnel down they fail like IPv4.
+
+In `--rules` mode, a domain-only rule depends on the server seeing a name. QUIC, encrypted DNS, or cached DNS answers can leave only an IPv4 or IPv6 destination address for the server to match. Use rules for both address families when you know the destination ranges, or use `--all` when every public connection must use WARP.
 - **MTU.** 1280 inside the tunnel; TCP segments are cut to fit by the user-space stack.
 - **Keepalive.** 25 s, and a handshake is repeated when the last one is older than the WireGuard limit. A dead tunnel is reported by `ostp warp status`, not hidden by retries.
 

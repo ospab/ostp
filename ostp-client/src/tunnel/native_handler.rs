@@ -661,6 +661,7 @@ mod connect_tests {
     fn a_refusal_by_the_servers_rules_is_told_apart() {
         use crate::tunnel::proxy::{socks_error_code, SOCKS_NOT_ALLOWED};
         assert_eq!(socks_error_code("connect failed: blocked by outbound rule: a.example:443"), SOCKS_NOT_ALLOWED);
+        assert_eq!(socks_error_code("connect failed: direct retry blocked by outbound proxy policy: connection refused"), SOCKS_NOT_ALLOWED);
         assert_eq!(socks_error_code("connect failed: a.example: blocked by DNS filtering"), SOCKS_NOT_ALLOWED);
         assert_eq!(socks_error_code("connect failed: dns resolution failed for a.example:443"), 0x04);
     }

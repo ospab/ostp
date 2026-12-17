@@ -80,7 +80,7 @@ pub async fn connect_target_named(
                 let proxy_addr = format!("{}:{}", outbound.address, outbound.port);
                 // Case-insensitive: a config saying "SOCKS5" means the same thing
                 // as "socks5", and silently treating it as unknown is a trap.
-                return match outbound.protocol.to_ascii_lowercase().as_str() {
+                let result = match outbound.protocol.to_ascii_lowercase().as_str() {
                     "socks5" => connect_via_socks5(&proxy_addr, target, eff_bind, &outbound.username, &outbound.password).await,
                     "http" => connect_via_http(&proxy_addr, target, eff_bind).await,
                     // FAIL CLOSED. This used to fall through to a direct
@@ -96,6 +96,12 @@ pub async fn connect_target_named(
                          directly, because the rules asked for the proxy"
                     )),
                 };
+                // Older clients already treat "blocked" as a terminal SOCKS
+                // error. A retry by address can lose the domain rule and
+                // select a direct exit when the upstream is unavailable.
+                return result.map_err(|err| anyhow::anyhow!(
+                    "direct retry blocked by outbound proxy policy: {err:#}"
+                ));
             }
             // action == Direct: egress directly, but still honour this rule's
             // send_from (falling back to the global bind_ip) — that is the whole
@@ -266,7 +272,13 @@ async fn match_ip_rule(host: &str, _port: u16, cidrs: &[String]) -> bool {
         return false;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return parsed.iter().any(|cidr| cidr.contains(&ip));
+        let mapped = match ip {
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4),
+            _ => None,
+        };
+        return parsed.iter().any(|cidr| {
+            cidr.contains(&ip) || mapped.is_some_and(|v4| cidr.contains(&v4))
+        });
     }
 
     false
@@ -774,6 +786,17 @@ mod tests {
             protocol: protocol.map(Into::into),
             action,
             send_from: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv4_and_mapped_ipv4_match_the_same_outbound_rule() {
+        let cfg = rules(vec![rule(&[], &["192.0.2.0/24"], None, OutboundAction::Proxy)], OutboundAction::Direct);
+        for protocol in ["tcp", "udp"] {
+            for target in ["192.0.2.10:443", "[::ffff:192.0.2.10]:443"] {
+                assert_eq!(select_outbound_action(target, protocol, &cfg, false).await.0, OutboundAction::Proxy);
+            }
+            assert_eq!(select_outbound_action("[2001:db8::10]:443", protocol, &cfg, false).await.0, OutboundAction::Direct);
         }
     }
 
