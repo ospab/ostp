@@ -52,7 +52,8 @@ where
         .mtu(config.ostp.mtu.tun_mtu())
         .build()?;
 
-    let mut runner_task = tokio::spawn(async move {
+    let mut workers = tokio::task::JoinSet::new();
+    workers.spawn(async move {
         if let Some(runner) = tcp_runner {
             let _ = runner.await;
         }
@@ -61,7 +62,7 @@ where
     // ── 8. Wire TUN ↔ smoltcp stack ───────────────────────────────────────────
     let (mut stack_sink, mut stack_stream) = stack.split();
 
-    let mut tun_to_stack = tokio::spawn(async move {
+    workers.spawn(async move {
         // Reassemble IPv4 fragments before the netstack sees them: smoltcp drops
         // UDP fragments with a wire::Error, which silently kills any >MTU UDP
         // datagram (game traffic in particular). See ip_reasm for the details.
@@ -105,7 +106,7 @@ where
     crate::rooms::attach_tun_sink(room_tx);
     #[cfg(not(feature = "rooms"))]
     let mut room_rx = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>().1;
-    let mut stack_to_tun = tokio::spawn(async move {
+    workers.spawn(async move {
         loop {
             let frame = tokio::select! {
                 next = stack_stream.next() => match next {
@@ -149,7 +150,7 @@ where
     let udp_matcher = matcher_arc.clone();
     let udp_lin_name = linux_phys_name.clone();
 
-    let mut udp_proxy_task = tokio::spawn(async move {
+    workers.spawn(async move {
         if let Some(udp_sock) = udp_socket {
             super::udp_nat::run_udp_nat(udp_sock, udp_proxy_addr, debug_udp, udp_matcher, phys_if_for_bypass, udp_lin_name).await;
         }
@@ -175,7 +176,7 @@ where
         a
     };
 
-    let mut tcp_accept_task = tokio::spawn(async move {
+    workers.spawn(async move {
         let Some(mut listener) = tcp_listener else { return; };
 
         // Connection tasks live in a JoinSet: aborting this task drops the set and
@@ -352,9 +353,10 @@ where
     // Android: the room's address is set only when the VPN interface is
     // established, so the app establishes it again and hands the new descriptor
     // over; the stack then runs on it. The connection to the server stays up.
-    let mut new_fd: Option<i32> = None;
-    tokio::select! {
-        _ = shutdown.changed() => {}
+    let result = tokio::select! {
+        // Honor shutdown and descriptor handoff if a worker ends at the same time.
+        biased;
+        _ = shutdown.changed() => Ok(None),
         fd = async {
             match swap.as_mut() {
                 Some(rx) => {
@@ -364,35 +366,59 @@ where
                 }
                 None => std::future::pending().await,
             }
-        } => { new_fd = Some(fd); }
-        _ = &mut runner_task => {}
-        _ = &mut tun_to_stack => {}
-        _ = &mut stack_to_tun => {}
-        _ = &mut udp_proxy_task => {}
-        _ = &mut tcp_accept_task => {}
-    }
+        } => Ok(Some(fd)),
+        ended = workers.join_next() => match ended {
+            Some(Err(e)) => Err(anyhow!("TUN worker failed: {e}")),
+            _ => Err(anyhow!("TUN worker stopped unexpectedly")),
+        },
+    };
 
-    // Stop every task and wait for it: a dropped JoinHandle only detaches the task,
-    // which would keep the TUN device and the userspace stack alive after the
-    // tunnel is stopped, and a restart in the same process would meet the old ones.
+    // Stop every task and wait for it: dropping a JoinHandle detaches the task.
     #[cfg(feature = "rooms")]
     crate::rooms::detach_tun_sink();
-    runner_task.abort();
-    tun_to_stack.abort();
-    stack_to_tun.abort();
-    udp_proxy_task.abort();
-    tcp_accept_task.abort();
     reload_task.abort();
-    let _ = tokio::join!(
-        runner_task,
-        tun_to_stack,
-        stack_to_tun,
-        udp_proxy_task,
-        tcp_accept_task,
-        reload_task
-    );
+    // join_next consumed the finished worker. Wait only for the remaining tasks.
+    workers.shutdown().await;
+    let _ = reload_task.await;
 
-    Ok(new_fd)
+    result
+}
+
+#[cfg(all(test, any(target_os = "windows", target_os = "linux")))]
+#[tokio::test]
+async fn tun_worker_eof_is_reported_after_cleanup() {
+    use tokio::io::AsyncReadExt;
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (_exclusions_tx, exclusions_rx) = watch::channel(Default::default());
+    let (tun_write, mut output) = tokio::io::duplex(16);
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let result = run_stack_over_tun(
+            crate::config::ClientConfig::default(),
+            shutdown_rx,
+            exclusions_rx,
+            tokio::io::empty(),
+            tun_write,
+            StackParams {
+                name: "Test",
+                active_msg: "TUN test stack started.",
+                phys_if_for_bypass: None,
+                linux_phys_name: None,
+            },
+            None,
+        )
+        .await;
+        assert_eq!(output.read(&mut [0]).await.unwrap(), 0);
+        result
+    })
+    .await
+    .expect("TUN worker cleanup did not finish");
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "TUN worker stopped unexpectedly"
+    );
 }
 
 /// Wraps the SOCKS side of a relayed flow and notes whether either direction
