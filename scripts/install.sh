@@ -25,6 +25,34 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
+# Match the archives produced by the Linux matrix in release.yml.
+release_arch() {
+    local machine="$1" elf_data
+    # Some little-endian MIPS kernels report "mips", just like big-endian
+    # kernels. EI_DATA (byte 5) of the running Bash ELF distinguishes them.
+    if [[ "$machine" == mips ]] &&
+        elf_data=$(od -An -tu1 -j5 -N1 "$BASH" 2>/dev/null) &&
+        [[ "$elf_data" =~ ^[[:space:]]*1[[:space:]]*$ ]]; then
+        machine=mipsel
+    fi
+
+    case "$machine" in
+        x86_64)       printf '%s\n' amd64 ;;
+        aarch64|arm64) printf '%s\n' arm64 ;;
+        i386|i686)    printf '%s\n' 386 ;;
+        armv7l)       printf '%s\n' armv7 ;;
+        mipsel)       printf '%s\n' mipsle ;;
+        riscv64)      printf '%s\n' riscv64 ;;
+        *)
+            printf '[error] Unsupported Linux architecture: %s\n' "$machine" >&2
+            return 1
+            ;;
+    esac
+}
+
+ARCH=$(release_arch "$(uname -m)")
+echo "Platform: linux/$ARCH"
+
 mkdir -p "$INSTALL_DIR"
 mkdir -p "$CONFIG_DIR"
 # The config holds every access key and the panel credentials: root only, or any
@@ -80,23 +108,6 @@ fi
 if [ -L "$BIN_LINK" ] && [ ! -e "$BIN_LINK" ]; then
     rm -f "$BIN_LINK"
 fi
-
-# -- Architecture detection -------------------------------------------
-
-ARCH=$(uname -m)
-case "$ARCH" in
-    x86_64)       ARCH="amd64" ;;
-    aarch64|arm64) ARCH="arm64" ;;
-    i386|i686)    ARCH="386" ;;
-    armv7l)       ARCH="armv7" ;;
-    mips|mipsel)  ARCH="$ARCH" ;;
-    *)
-        echo "[warn] Unknown architecture $ARCH, defaulting to amd64."
-        ARCH="amd64"
-        ;;
-esac
-
-echo "Platform: linux/$ARCH"
 
 # -- Parse arguments ----------------------------------------------------
 TARGET_VERSION=""

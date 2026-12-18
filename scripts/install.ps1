@@ -5,7 +5,21 @@ param(
 $ErrorActionPreference = "Stop"
 $repo = "ospab/ostp"
 
-# 1. Install path resolution
+# 1. Architecture detection. Use the native OS architecture under WOW64.
+# Match the archives produced by the Windows matrix in release.yml.
+function Get-ReleaseArchitecture([string]$Architecture, [string]$NativeArchitecture) {
+    $platform = if ($NativeArchitecture) { $NativeArchitecture } else { $Architecture }
+    switch ($platform) {
+        "AMD64" { return "amd64" }
+        "ARM64" { return "arm64" }
+        "x86"   { return "386" }
+        default { throw "Unsupported Windows architecture: '$platform'." }
+    }
+}
+
+$arch = Get-ReleaseArchitecture $Env:PROCESSOR_ARCHITECTURE $Env:PROCESSOR_ARCHITEW6432
+
+# 2. Install path resolution
 $InstallDir = "C:\opt\ostp"
 
 if (Test-Path "config.json") {
@@ -33,7 +47,7 @@ Write-Host " OSTP Installer v3"
 Write-Host "========================================================"
 Write-Host "Install directory: $InstallDir"
 
-# 2. Access check
+# 3. Access check
 $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 if (-not (Test-Path $InstallDir)) {
@@ -58,12 +72,6 @@ if (-not (Test-Path $InstallDir)) {
         Write-Error "Directory '$InstallDir' is read-only. Run as Administrator."
         exit 1
     }
-}
-
-# 3. Architecture detection
-$arch = "amd64"
-if ([System.Environment]::Is64BitOperatingSystem -and ($Env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $Env:PROCESSOR_ARCHITEW6432 -eq "ARM64")) {
-    $arch = "arm64"
 }
 
 # 4. Fetch latest release
