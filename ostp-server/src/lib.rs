@@ -637,8 +637,10 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
     let key_count = shared_keys.read().unwrap_or_else(|e| e.into_inner()).len();
     tracing::info!(listeners = bind_addrs.len(), keys = key_count, packet_loops = shard_count, "server started");
     tracing::info!("ARQ config: max_reorder=16384, reorder_buf=8192, sent_history=32768, rto=100ms");
+    // The writer outlives the packet loop even when the shutdown deadline cancels it.
+    let mut stats_writer = stats_file.map(StatsWriter::new);
     tokio::select! {
-        res = run_server_loop(sniff, sockets, dispatchers, shared, ui_cmd_rx, ui_event_tx, shared_keys, router, stats_file.clone()) => {
+        res = run_server_loop(sniff, sockets, dispatchers, shared, ui_cmd_rx, ui_event_tx, shared_keys, router, &mut stats_writer) => {
             if let Err(e) = res {
                 tracing::error!("Server error: {e}");
             }
@@ -660,10 +662,8 @@ pub async fn run_server(params: ServerParams) -> Result<()> {
     // A restart or an update stops the service here: keep what was counted
     // since the last periodic write (up to STATS_INTERVAL of traffic, and the
     // DNS counters and query log).
-    if let Some(path) = &stats_file {
-        if let Err(e) = write_stats_file(path, &final_stats(&traffic, process_started)) {
-            tracing::warn!("could not save traffic to {}: {e}", path.display());
-        }
+    if let Some(writer) = stats_writer {
+        writer.finish(final_stats(&traffic, process_started)).await;
     }
     dns_server.persist();
 
@@ -762,7 +762,7 @@ async fn run_server_loop(
     ui_event_tx: mpsc::UnboundedSender<UiEvent>,
     shared_keys: std::sync::Arc<std::sync::RwLock<HashMap<String, crate::api::UserMeta>>>,
     router: std::sync::Arc<crate::router::Router>,
-    stats_file: Option<std::path::PathBuf>,
+    stats_writer: &mut Option<StatsWriter>,
 ) -> Result<()> {
     let tcp_map: TcpMap = std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new()));
 
@@ -923,19 +923,15 @@ async fn run_server_loop(
 
     loop {
         tokio::select! {
-            _ = stats_tick.tick(), if stats_file.is_some() => {
-                let snapshot = StatsFile {
-                    written_at: unix_secs(std::time::SystemTime::now()),
-                    started_at: unix_secs(started_at),
-                    sessions: shared.active_sessions(),
-                    users: shared.snapshot_all_users(),
-                };
-                let path = stats_file.clone().unwrap();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = write_stats_file(&path, &snapshot) {
-                        tracing::debug!("could not write {}: {e}", path.display());
-                    }
-                });
+            _ = stats_tick.tick(), if stats_writer.is_some() => {
+                if let Some(writer) = stats_writer.as_mut() {
+                    writer.periodic(|| StatsFile {
+                        written_at: unix_secs(std::time::SystemTime::now()),
+                        started_at: unix_secs(started_at),
+                        sessions: shared.active_sessions(),
+                        users: shared.snapshot_all_users(),
+                    });
+                }
             }
             cmd = ui_cmd_rx.recv() => {
                 match cmd {
@@ -1474,6 +1470,41 @@ fn unix_secs(t: std::time::SystemTime) -> u64 {
     t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Serializes stats writes across normal operation and shutdown. A slow disk
+/// skips periodic snapshots rather than letting an old one overwrite the final one.
+struct StatsWriter {
+    path: std::path::PathBuf,
+    pending: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl StatsWriter {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path, pending: None }
+    }
+
+    fn periodic(&mut self, snapshot: impl FnOnce() -> StatsFile) {
+        if self.pending.as_ref().is_some_and(|job| !job.is_finished()) {
+            return;
+        }
+        let path = self.path.clone();
+        let snapshot = snapshot();
+        self.pending = Some(tokio::task::spawn_blocking(move || {
+            if let Err(e) = write_stats_file(&path, &snapshot) {
+                tracing::debug!("could not write {}: {e}", path.display());
+            }
+        }));
+    }
+
+    async fn finish(self, snapshot: StatsFile) {
+        if let Some(job) = self.pending {
+            let _ = job.await;
+        }
+        if let Err(e) = write_stats_file(&self.path, &snapshot) {
+            tracing::warn!("could not save traffic to {}: {e}", self.path.display());
+        }
+    }
+}
+
 /// Written to a temporary file and renamed, so a reader never sees half of it.
 /// Only root can read it: it holds the access keys.
 fn write_stats_file(path: &std::path::Path, stats: &StatsFile) -> std::io::Result<()> {
@@ -1767,6 +1798,32 @@ mod traffic_tests {
         assert_eq!(a.limit_bytes, Some(4096), "the limit comes from the config, not the old file");
         assert!(a.is_over_limit(), "a restart no longer resets the traffic limit");
         assert!(!fresh.contains_key("key-gone"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_stats_are_written_after_a_pending_periodic_snapshot() {
+        let path = std::env::temp_dir().join(format!("ostp-stats-order-{}.json", rand::random::<u64>()));
+        let mut writer = StatsWriter::new(path.clone());
+        let (resume, wait) = tokio::sync::oneshot::channel::<()>();
+        let old_path = path.clone();
+        writer.pending = Some(tokio::spawn(async move {
+            wait.await.unwrap();
+            let old = StatsFile { written_at: 20, started_at: 10, sessions: 1, users: Vec::new() };
+            write_stats_file(&old_path, &old).unwrap();
+        }));
+
+        writer.periodic(|| panic!("there must be at most one periodic writer"));
+        let final_snapshot = StatsFile { written_at: 30, started_at: 10, sessions: 0, users: Vec::new() };
+        let write = writer.finish(final_snapshot);
+        tokio::pin!(write);
+        assert!(futures_util::poll!(write.as_mut()).is_pending());
+        assert!(!path.exists());
+        resume.send(()).unwrap();
+        write.await;
+
+        let saved: StatsFile = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!((saved.written_at, saved.sessions), (30, 0));
         std::fs::remove_file(path).unwrap();
     }
 
