@@ -104,6 +104,7 @@ async fn start_server_with(
             webpath: String::new(),
             username: String::new(),
             password_hash: String::new(),
+            config_validator: None,
         }),
         fallback_config: None,
         privacy: ostp_core::logpriv::Privacy::Normal,

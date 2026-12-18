@@ -1310,6 +1310,52 @@ fn wizard_register_windows_service(config_path: &std::path::Path) -> Result<()> 
     Ok(())
 }
 
+struct ServerConfigSections {
+    dns: Option<ostp_server::dns::DnsConfig>,
+    overnet: Option<ostp_server::OvernetConfig>,
+    warp: Option<ostp_server::warp::WarpConfig>,
+}
+
+// These sections are untyped in ServerConfig so ostp-client does not depend on
+// ostp-server. Check them the same way when starting and when saving a config.
+fn parse_server_config_sections(
+    config: &ostp_client::config::ServerConfig,
+) -> Result<ServerConfigSections> {
+    let dns = config
+        .dns
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .context("Invalid 'dns' section in server config")?;
+    let overnet = config
+        .overnet
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .context("Invalid 'overnet' section in server config")?;
+    ostp_server::rooms::RoomsConfig::from_value(config.rooms.as_ref())
+        .map_err(|e| anyhow!("Invalid 'rooms' section in server config: {e}"))?;
+    let warp = config
+        .warp
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .context("Invalid 'warp' section in server config")?;
+    Ok(ServerConfigSections { dns, overnet, warp })
+}
+
+fn validate_panel_server_config(value: serde_json::Value) -> std::result::Result<(), String> {
+    let config: UnifiedConfig =
+        serde_json::from_value(value).map_err(|e| format!("Invalid server config: {e}"))?;
+    config.validate().map_err(|e| e.to_string())?;
+    let AppMode::Server(server) = config.mode else {
+        return Err("Invalid config: mode must be 'server'".into());
+    };
+    parse_server_config_sections(&server)
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+}
+
 async fn run_app() -> Result<()> {
     let raw_args = Args::parse();
     let mut args = LegacyArgs {
@@ -1888,6 +1934,7 @@ async fn run_app() -> Result<()> {
 
     match config.mode {
         AppMode::Server(server_cfg) => {
+            let sections = parse_server_config_sections(&server_cfg)?;
             let listen_addrs = server_cfg.listen.addresses();
             println!("{} Starting server on {:?}", "[ostp]".cyan().bold(), listen_addrs);
             let privacy = ostp_client::config::LogCfg::resolve(server_cfg.log.as_ref(), server_cfg.debug.unwrap_or(false));
@@ -1920,6 +1967,7 @@ async fn run_app() -> Result<()> {
                 webpath: a.webpath.unwrap_or_default(),
                 username: a.username.unwrap_or_default(),
                 password_hash: a.password_hash.unwrap_or_default(),
+                config_validator: Some(validate_panel_server_config),
             });
             let fallback_config = server_cfg.fallback.map(|f| ostp_server::FallbackConfig {
                 enabled: f.enabled.unwrap_or(false),
@@ -1953,24 +2001,6 @@ async fn run_app() -> Result<()> {
                     include_udp: s.includes("udp"),
                 }
             });
-            // ServerConfig keeps `dns` untyped so ostp-client need not depend on ostp-server.
-            let dns_cfg: Option<ostp_server::dns::DnsConfig> = server_cfg
-                .dns
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| anyhow!("Invalid 'dns' section in server config: {e}"))?;
-            let overnet_cfg: Option<ostp_server::OvernetConfig> = server_cfg
-                .overnet
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| anyhow!("Invalid 'overnet' section in server config: {e}"))?;
-            ostp_server::rooms::RoomsConfig::from_value(server_cfg.rooms.as_ref())
-                .map_err(|e| anyhow!("Invalid 'rooms' section in server config: {e}"))?;
-            let warp_cfg: Option<ostp_server::warp::WarpConfig> = server_cfg
-                .warp
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| anyhow!("Invalid 'warp' section in server config: {e}"))?;
             let wire = match &server_cfg.protocol {
                 Some(p) => ostp_server::WireSettings {
                     server_key: p.private_key().map_err(|e| anyhow!("Invalid 'protocol' section in server config: {e}"))?,
@@ -1987,12 +2017,12 @@ async fn run_app() -> Result<()> {
                 api_config,
                 fallback_config,
                 privacy,
-                dns_config: dns_cfg,
+                dns_config: sections.dns,
                 config_path: Some(args.config),
                 tls,
                 subscription,
-                overnet: overnet_cfg,
-                warp: warp_cfg,
+                overnet: sections.overnet,
+                warp: sections.warp,
                 local_access: server_cfg.local_access,
                 wire,
             })
@@ -2294,6 +2324,24 @@ mod config_guard_tests {
         let path = dir.join("config.json");
         fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn panel_config_uses_startup_schema_and_section_validation() {
+        let valid = serde_json::json!({
+            "mode": "server",
+            "listen": "127.0.0.1:50000",
+            "access_keys": ["test-key"]
+        });
+        assert!(validate_panel_server_config(valid.clone()).is_ok());
+
+        let mut wrong_type = valid.clone();
+        wrong_type["access_keys"] = serde_json::json!([{"name": "missing the key"}]);
+        assert!(validate_panel_server_config(wrong_type).is_err());
+        let mut wrong_dns = valid;
+        wrong_dns["dns"] = serde_json::json!(false);
+        let error = validate_panel_server_config(wrong_dns).unwrap_err();
+        assert!(error.contains("Invalid 'dns' section"), "{error}");
     }
 
     #[test]

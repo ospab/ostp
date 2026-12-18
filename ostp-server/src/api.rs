@@ -111,6 +111,7 @@ pub struct ApiState {
     /// Subscription URL prefix (e.g. "/sub") when subscriptions are served.
     pub subscription_prefix: Option<String>,
     pub config_path: Option<std::path::PathBuf>,
+    pub config_validator: Option<ConfigValidator>,
     pub dns_server: std::sync::Arc<crate::dns::DnsServer>,
     pub audit_logs: Arc<RwLock<Vec<AuditLogEntry>>>,
     pub router: std::sync::Arc<crate::router::Router>,
@@ -149,6 +150,9 @@ pub struct CreateAuditLogRequest {
 
 // ── API configuration ────────────────────────────────────────────────────────
 
+/// Optional application-level config parser/validator, shared with server startup.
+pub type ConfigValidator = fn(serde_json::Value) -> Result<(), String>;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ApiConfig {
     pub enabled: bool,
@@ -160,6 +164,9 @@ pub struct ApiConfig {
     pub username: String,
     #[serde(default)]
     pub password_hash: String,
+    /// Supplied by the host application rather than read from config.json.
+    #[serde(skip)]
+    pub config_validator: Option<ConfigValidator>,
 }
 
 impl Default for ApiConfig {
@@ -171,6 +178,7 @@ impl Default for ApiConfig {
             webpath: String::new(),
             username: String::new(),
             password_hash: String::new(),
+            config_validator: None,
         }
     }
 }
@@ -504,6 +512,7 @@ pub async fn start_api_server(
         subscription_prefix,
         devices: crate::devices::DeviceStore::shared(config_path.as_ref().and_then(|p| p.parent()).map(|d| d.join("devices.json"))),
         config_path,
+        config_validator: config.config_validator,
         dns_server,
         audit_logs: Arc::new(RwLock::new(Vec::new())),
         router,
@@ -835,13 +844,15 @@ enum KeyChange {
 
 const ERR_ALREADY_IN_FILE: &str = "user already exists in config.json";
 const ERR_NOT_IN_FILE: &str = "user is not in config.json any more (removed by another change)";
+const ERR_LAST_USER: &str = "this is the last user; add another one first";
 
-/// What a failed save says to the panel: the two known causes as they are, any
+/// What a failed save says to the panel: known causes as they are, any
 /// other (a disk error, a config that does not parse) in general terms.
 fn save_error_message(e: &str) -> &'static str {
     match e {
         ERR_ALREADY_IN_FILE => ERR_ALREADY_IN_FILE,
         ERR_NOT_IN_FILE => ERR_NOT_IN_FILE,
+        ERR_LAST_USER => ERR_LAST_USER,
         _ => "failed to save configuration",
     }
 }
@@ -927,7 +938,14 @@ fn apply_key_change(config: &mut serde_json::Value, change: &KeyChange) -> Resul
             obj.insert("sub_id".to_string(), serde_json::Value::String(sub_id.clone()));
             list[i] = serde_json::Value::Object(obj);
         }
-        KeyChange::Remove(key) => list.retain(|e| key_of(e).as_deref() != Some(key.as_str())),
+        KeyChange::Remove(key) => {
+            // Check the locked file, not live state: the CLI or another request
+            // may have removed a user since the last reload.
+            if !list.iter().filter_map(key_of).any(|existing| existing != *key) {
+                return Err(ERR_LAST_USER.to_string());
+            }
+            list.retain(|e| key_of(e).as_deref() != Some(key.as_str()));
+        }
     }
     Ok(())
 }
@@ -973,6 +991,47 @@ async fn handle_get_config(
     }
 }
 
+fn validate_config_replacement(
+    body: &serde_json::Value,
+    config_validator: Option<ConfigValidator>,
+) -> Result<(), String> {
+    if body.get("mode").and_then(serde_json::Value::as_str) != Some("server") {
+        return Err("Invalid config: mode must be 'server'".into());
+    }
+    let keys = body
+        .get("access_keys")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("Invalid config: access_keys must be a list")?;
+    if keys.is_empty() {
+        return Err("a server config needs at least one access key".into());
+    }
+    if keys.len() > MAX_USERS {
+        return Err("too many users (10000 at most)".into());
+    }
+    let is_address = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .is_some_and(|s| s.parse::<std::net::SocketAddr>().is_ok())
+    };
+    let listen = body.get("listen").ok_or("Invalid config: missing 'listen' field")?;
+    if !is_address(listen)
+        && !listen
+            .as_array()
+            .is_some_and(|addrs| !addrs.is_empty() && addrs.iter().all(is_address))
+    {
+        return Err("Invalid config: listen must contain socket addresses".into());
+    }
+    if let Some(validate) = config_validator {
+        validate(body.clone())?;
+    } else {
+        for entry in keys {
+            serde_json::from_value::<ostp_core::access_keys::AccessKeyEntry>(entry.clone())
+                .map_err(|_| "Invalid config: malformed entry in access_keys")?;
+        }
+    }
+    Ok(())
+}
+
 async fn handle_put_config(
     State(state): State<ApiState>,
     headers: axum::http::HeaderMap,
@@ -986,17 +1045,12 @@ async fn handle_put_config(
         return api_error("No config path registered (run-time only)");
     };
 
-    if body.get("mode").and_then(|m| m.as_str()).is_none() {
-        return api_error("Invalid config: missing 'mode' field");
-    }
-    if let Some(keys) = body.get("access_keys") {
-        match keys.as_array() {
-            None => return api_error("Invalid config: access_keys must be a list"),
-            Some(list) if list.len() > MAX_USERS => return api_error("too many users (10000 at most)"),
-            Some(_) => {}
-        }
+    if let Err(e) = validate_config_replacement(&body, state.config_validator) {
+        return api_error(&e);
     }
 
+    // Write the original JSON rather than the typed representation: preserve
+    // unknown fields understood by other OSTP components or versions.
     let new_content = match serde_json::to_string_pretty(&body) {
         Ok(s) => s,
         Err(e) => return api_error(&format!("Failed to format config JSON: {}", e)),
@@ -1319,18 +1373,25 @@ async fn delete_user(
         return api_unauthorized::<String>();
     }
 
-    let old_meta = match state.access_keys.write().unwrap_or_else(|e| e.into_inner()).remove(&key) {
-        Some(m) => m,
-        None => return api_error::<String>("User not found"),
-    };
-    let old_stats = state.user_stats.write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    if !state
+        .access_keys
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key)
+    {
+        return api_error::<String>("User not found");
+    }
 
     if let Err(e) = save_key_change(&state, KeyChange::Remove(key.clone())) {
-        tracing::error!("Failed to save config after removing user: {}", e);
-        restore_user(&state, &key, Some(old_meta), old_stats);
+        if e != ERR_LAST_USER {
+            tracing::error!("Failed to save config after removing user: {}", e);
+        }
         return api_error::<String>(save_error_message(&e));
     }
-    // Only once the removal is on disk: the record of its devices goes with it.
+    // Publish the removal only when it has been accepted on disk, so a failed
+    // validation cannot interrupt a live session.
+    state.access_keys.write().unwrap_or_else(|e| e.into_inner()).remove(&key);
+    state.user_stats.write().unwrap_or_else(|e| e.into_inner()).remove(&key);
     let devices = state.devices.clone();
     let token = ostp_core::subscription::token_for_key(&key);
     let _ = tokio::task::spawn_blocking(move || devices.clear(&token)).await;
@@ -1778,6 +1839,7 @@ mod tests {
             tls_link: None,
             subscription_prefix: None,
             config_path: None,
+            config_validator: None,
             dns_server: crate::dns::DnsServer::new(Default::default(), None),
             audit_logs: Arc::new(RwLock::new(Vec::new())),
             devices: Arc::new(crate::devices::DeviceStore::in_memory()),
@@ -2094,6 +2156,83 @@ mod tests {
     }
 
     /// A config that does not parse is not overwritten.
+    #[tokio::test]
+    async fn test_put_config_preserves_file_on_validation_error() {
+        let path = std::env::temp_dir().join(format!("ostp-api-config-{}.json", rand::random::<u64>()));
+        let original = r#"{ "mode": "server", "listen": "127.0.0.1:50000", "access_keys": ["test-key"] }"#;
+        std::fs::write(&path, original).unwrap();
+        let mut state = make_test_state("panel");
+        state.config_path = Some(path.clone());
+        state.config_validator = Some(|body| {
+            if body.get("dns").is_some_and(|dns| !dns.is_object()) {
+                return Err("Invalid 'dns' section in server config".into());
+            }
+            Ok(())
+        });
+
+        let source: serde_json::Value = serde_json::from_str(original).unwrap();
+        let mut missing_listen = source.clone();
+        missing_listen.as_object_mut().unwrap().remove("listen");
+        let mut no_keys = source.clone();
+        no_keys["access_keys"] = serde_json::json!([]);
+        let mut invalid_dns = source.clone();
+        invalid_dns["dns"] = serde_json::json!("not a DNS section");
+        for bad in [missing_listen, no_keys, invalid_dns] {
+            let response = handle_put_config(State(state.clone()), headers_with_bearer("test-token"), Json(bad))
+                .await
+                .into_response();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert!(!path.with_extension("json.bak").exists());
+        }
+
+        let mut valid = source;
+        valid["future_setting"] = serde_json::json!(true);
+        let response = handle_put_config(State(state), headers_with_bearer("test-token"), Json(valid.clone()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(parse_config(&path).unwrap(), valid);
+        std::fs::remove_file(path.with_extension("json.bak")).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_delete_rejects_last_on_disk_user_without_touching_live_state() {
+        let path = std::env::temp_dir().join(format!("ostp-api-delete-{}.json", rand::random::<u64>()));
+        let original = r#"{ "mode": "server", "listen": "127.0.0.1:50000", "access_keys": ["key-a"] }"#;
+        std::fs::write(&path, original).unwrap();
+        let mut state = make_test_state("panel");
+        state.config_path = Some(path.clone());
+        state.access_keys.write().unwrap().extend([
+            ("key-a".into(), meta(Some("Alice"), None)),
+            // A just-edited config can have one user on disk while the
+            // running server has not yet reloaded its copy.
+            ("key-b".into(), meta(Some("Bob"), None)),
+        ]);
+        let stats = Arc::new(UserStats::new(None));
+        state.user_stats.write().unwrap().insert("key-a".into(), stats.clone());
+
+        let response = delete_user(State(state.clone()), Path("key-a".into()), headers_with_bearer("test-token"))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(state.access_keys.read().unwrap().contains_key("key-a"));
+        assert!(Arc::ptr_eq(&state.user_stats.read().unwrap()["key-a"], &stats));
+
+        let mut two = parse_config(&path).unwrap();
+        two["access_keys"] = serde_json::json!(["key-a", "key-b"]);
+        std::fs::write(&path, two.to_string()).unwrap();
+        let response = delete_user(State(state.clone()), Path("key-a".into()), headers_with_bearer("test-token"))
+            .await
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(parse_config(&path).unwrap()["access_keys"], serde_json::json!(["key-b"]));
+        assert!(!state.access_keys.read().unwrap().contains_key("key-a"));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn test_edit_config_leaves_broken_file_alone() {
         let dir = std::env::temp_dir().join(format!("ostp-api-test-{}", rand::random::<u64>()));
