@@ -11,6 +11,7 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 ### Fixed
 - TCP connections required to use an outbound proxy such as WARP no longer retry by IP after the proxy fails. IPv4 outbound CIDR rules also match IPv4-mapped IPv6 destinations for TCP and UDP.
 - Android signals the core when network access returns on the same network and requests one extra recovery after 30 seconds of reconnecting in the background.
+- Android per-app Proxy Mode refuses to start when no selected app is installed, instead of sending all apps through the VPN. This also applies to the Quick Settings tile.
 
 ### Added
 - `docs/ru/gost/`: design documentation of OSTP in Russian, laid out as GOST 7.32-2017 requires (draft). Written so far: title page, abstract, terms, abbreviations, introduction, section 1 (purpose and requirements) and section 2 (composition and architecture). The other sections are planned in the folder's README.

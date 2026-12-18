@@ -208,7 +208,9 @@ class _AppRoutingScreenState extends State<AppRoutingScreen> {
                 Text(
                   _routingMode == 'bypass' 
                       ? 'Selected apps bypass the VPN (direct connection).' 
-                      : 'Only selected apps are routed through the VPN.',
+                      : _selectedPackages.isEmpty
+                          ? 'Select at least one installed app to use Proxy Mode.'
+                          : 'Only selected apps are routed through the VPN.',
                   style: const TextStyle(fontSize: 13, color: Colors.white54),
                   textAlign: TextAlign.center,
                 ),

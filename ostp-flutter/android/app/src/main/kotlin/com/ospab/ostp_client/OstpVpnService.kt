@@ -423,14 +423,16 @@ class OstpVpnService : VpnService() {
             val packages = appRules?.optJSONArray("packages")
             
             if (mode == "proxy") {
-                if (packages != null) {
-                    for (i in 0 until packages.length()) {
-                        val pkg = packages.getString(i)
-                        try {
-                            builder.addAllowedApplication(pkg)
-                        } catch (e: Throwable) {
-                            Log.e("OstpVpnService", "Failed to add allowed application $pkg: $e")
-                        }
+                val selected = if (packages == null) emptyList() else
+                    List(packages.length()) { packages.getString(it) }
+                // Guard the builder, not just the app's Connect button: this also
+                // covers tile starts and packages that were uninstalled after selection.
+                applyAppAllowlist(selected) { pkg ->
+                    try {
+                        builder.addAllowedApplication(pkg)
+                        true
+                    } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+                        false
                     }
                 }
             } else {

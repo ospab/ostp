@@ -164,6 +164,8 @@ The `exclude` block lists what bypasses the tunnel and goes out directly:
 
 Changes to `config.json` take effect without a reconnect.
 
+On Android, **App routing → Proxy Mode** sends only the selected apps through the VPN. Choose at least one installed app: if the selection is empty or every selected app has been removed, the VPN does not start. **Bypass Mode** lets selected apps connect directly instead.
+
 ## Multiplexing
 
 Every proxied TCP connection and UDP flow already shares the one encrypted session as `RelayMessage`s (`Connect`, `Data`, `Close`, `UdpAssociate`, `UdpData`), so any number of tabs and downloads fit in it.
