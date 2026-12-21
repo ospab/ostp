@@ -8,10 +8,39 @@ pub use ostp_dns::{Dns as DnsServer, DnsSettings as DnsConfig};
 pub fn proxy_url(outbound: Option<&crate::outbound::OutboundConfig>) -> Option<String> {
     let o = outbound.filter(|o| o.enabled)?;
     let auth = if o.username.is_empty() { String::new() } else { format!("{}:{}@", o.username, o.password) };
-    match o.protocol.as_str() {
+    match o.protocol.to_ascii_lowercase().as_str() {
         "socks5" => Some(format!("socks5h://{auth}{}:{}", o.address, o.port)),
         "http" => Some(format!("http://{auth}{}:{}", o.address, o.port)),
-        _ => None,
+        // An enabled but invalid proxy must not silently restore direct DNS.
+        // An invalid URL causes the DNS upstream setup to fail closed.
+        _ => Some("unsupported-outbound-proxy://invalid".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::outbound::{OutboundAction, OutboundConfig};
+
+    fn outbound(protocol: &str) -> OutboundConfig {
+        OutboundConfig {
+            enabled: true,
+            protocol: protocol.into(),
+            address: "127.0.0.1".into(),
+            port: 40000,
+            username: String::new(),
+            password: String::new(),
+            rules: vec![],
+            default_action: OutboundAction::Proxy,
+        }
+    }
+
+    #[test]
+    fn enabled_proxy_never_silently_disables_dns_proxy() {
+        assert_eq!(proxy_url(Some(&outbound("SOCKS5"))).as_deref(), Some("socks5h://127.0.0.1:40000"));
+        assert_eq!(proxy_url(Some(&outbound("HTTP"))).as_deref(), Some("http://127.0.0.1:40000"));
+        assert!(proxy_url(Some(&outbound("unknown"))).is_some());
+        assert_eq!(proxy_url(None), None);
     }
 }
 

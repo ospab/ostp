@@ -9,6 +9,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 ## [Unreleased]
 
 ### Fixed
+- Prevented DNS from falling back to direct queries when an enabled outbound proxy has an uppercase or unsupported protocol.
+
+### Fixed
 - TCP connections required to use an outbound proxy such as WARP no longer retry by IP after the proxy fails. IPv4 outbound CIDR rules also match IPv4-mapped IPv6 destinations for TCP and UDP.
 - Android signals the core when network access returns on the same network and requests one extra recovery after 30 seconds of reconnecting in the background.
 
