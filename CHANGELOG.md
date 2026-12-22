@@ -9,6 +9,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 ## [Unreleased]
 
 ### Fixed
+- Connection statistics wrap long queue delays on narrow desktop and Android screens.
+
+### Fixed
 - Prevented DNS from falling back to direct queries when an enabled outbound proxy has an uppercase or unsupported protocol.
 
 ### Fixed

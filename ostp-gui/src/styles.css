@@ -290,8 +290,8 @@ a { text-decoration: none; }
   gap: 2px;
   padding: 10px 4px;
   flex: 1;
-  min-width: 80px;
-  white-space: nowrap;
+  min-width: 0;
+  text-align: center;
 }
 .live-stat-label { font-size: 0.7rem; color: var(--c-txt-2); }
 .live-stat-value {
@@ -300,6 +300,8 @@ a { text-decoration: none; }
   font-family: var(--font-mono);
   color: var(--c-txt-1);
   font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .live-stat-value.rtt-good { color: var(--c-green); }
 .live-stat-value.rtt-warn { color: var(--c-amber); }

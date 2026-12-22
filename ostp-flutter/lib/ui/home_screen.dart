@@ -1003,12 +1003,16 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
                 children: [
                   Icon(Icons.speed_rounded, size: 13, color: _pingColor),
                   const SizedBox(width: 6),
-                  Text(
-                    _pingText,
-                    style: TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.bold,
-                      color: _pingColor,
+                  Flexible(
+                    child: Text(
+                      _pingText,
+                      textAlign: TextAlign.center,
+                      softWrap: true,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.bold,
+                        color: _pingColor,
+                      ),
                     ),
                   ),
                 ],
