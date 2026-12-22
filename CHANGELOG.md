@@ -9,6 +9,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 ## [Unreleased]
 
 ### Fixed
+- Release promotion preserves beta iteration numbers and promotes the tested beta to stable.
+
+### Fixed
 - Connection statistics wrap long queue delays on narrow desktop and Android screens.
 
 ### Fixed

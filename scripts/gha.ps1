@@ -22,7 +22,7 @@
   parseable, so that's the only place the iteration number is allowed to
   live: the git tag.
 
-  Promoting to beta/master first fast-forwards that branch to `alpha`
+  Promoting to beta fast-forwards it to `alpha`, and master to `beta`
   (--ff-only — this always succeeds cleanly as long as nobody ever commits
   directly to beta/master, per CONTRIBUTING.md's branch strategy), so
   a release always ships alpha's latest, not a stale branch. Switching to a
@@ -133,7 +133,6 @@ if ($IsNewTarget) {
     # Entering a channel that wasn't active last run (a promotion) starts
     # THAT channel's count fresh — it doesn't inherit alpha's iteration number.
     $BranchChanged = ($ResolvedBranch -ne $PrevBranch)
-    if ($BranchChanged -and $ResolvedBranch -eq "beta") { $BetaIter = 0 }
     if ($BranchChanged -and $ResolvedBranch -eq "alpha") { $AlphaIter = 0 }
 }
 
@@ -144,6 +143,7 @@ elseif ($Channel -eq "beta") { $BetaIter++ }
 $Iteration = if ($Channel -eq "alpha") { $AlphaIter } else { $BetaIter }
 
 $Tag = if ($Channel -eq "stable") { "v$TargetVersion" } else { "v$TargetVersion-$Channel.$Iteration" }
+if (git tag --list $Tag) { Fail "Tag $Tag already exists. Update release state before retrying." }
 
 Write-Step "Releasing $Tag on '$ResolvedBranch'"
 
@@ -155,8 +155,9 @@ if ($CurrentBranch -ne $ResolvedBranch) {
     if ($LASTEXITCODE -ne 0) { Fail "Could not check out branch '$ResolvedBranch'." }
 }
 if ($ResolvedBranch -ne "alpha") {
-    Write-Step "Fast-forwarding $ResolvedBranch to alpha (promotion)"
-    git merge alpha --ff-only 2>&1 | Out-Null
+    $PromotionSource = if ($ResolvedBranch -eq "master") { "beta" } else { "alpha" }
+    Write-Step "Fast-forwarding $ResolvedBranch to $PromotionSource (promotion)"
+    git merge $PromotionSource --ff-only 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) {
         $msg = "'$ResolvedBranch' has diverged from alpha and can't fast-forward. " +
                "Per CONTRIBUTING.md, nothing should ever be committed directly to " +
