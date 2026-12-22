@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+## [0.5.1-beta.2] - 2026-12-22
+
 ### Fixed
 - Release promotion preserves beta iteration numbers and promotes the tested beta to stable.
 
