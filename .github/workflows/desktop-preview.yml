@@ -1,0 +1,59 @@
+name: Windows x64 desktop preview
+
+on:
+  push:
+    branches: [codex/desktop-windows-x64-preview]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-gui-x86_64-pc-windows-msvc
+          workspaces: |
+            . -> target
+            ostp-gui/src-tauri -> target
+          save-if: false
+      - name: Install desktop dependencies
+        working-directory: ostp-gui
+        run: npm ci
+      - name: Build Windows helper
+        run: cargo build --locked -p ostpd --release --target x86_64-pc-windows-msvc
+      - name: Build portable desktop client
+        working-directory: ostp-gui
+        run: npx --no-install tauri build --no-bundle --target x86_64-pc-windows-msvc
+      - name: Collect portable files
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Force -Path 'preview' | Out-Null
+          Copy-Item 'ostp-gui/src-tauri/target/x86_64-pc-windows-msvc/release/ostp-gui.exe' 'preview/'
+          Copy-Item 'target/x86_64-pc-windows-msvc/release/ostpd.exe' 'preview/'
+          $archive = Join-Path $env:RUNNER_TEMP 'wintun.zip'
+          $driver = Join-Path $env:RUNNER_TEMP 'wintun-preview'
+          Invoke-WebRequest 'https://www.wintun.net/builds/wintun-0.14.1.zip' -OutFile $archive
+          Expand-Archive $archive -DestinationPath $driver
+          Copy-Item (Join-Path $driver 'wintun/bin/amd64/wintun.dll') 'preview/'
+          Copy-Item (Join-Path $driver 'wintun/LICENSE.txt') 'preview/Wintun-LICENSE.txt'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ostp-desktop-windows-x64-preview
+          path: preview/
+          if-no-files-found: error
+          retention-days: 14
