@@ -272,6 +272,35 @@ async fn a_v6_profile_connects_to_a_v6_only_server_over_udp() {
     v6_profile_works("udp").await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn v6_client_can_send_data_through_the_relay_over_udp_and_uot() {
+    let (protocol, public) = section(false);
+    let server = start_server(Some(protocol)).await;
+    let echo = start_echo().await;
+    let relay = SocketAddr::from(([127, 0, 0, 1], free_port()));
+    let task = tokio::spawn(ostp_server::relay_node::run_relay_node(ostp_server::RelayConfig {
+        listen_addrs: vec![relay.to_string()],
+        upstream_tcp: server.to_string(),
+        upstream_udp: server.to_string(),
+    }));
+    timeout(Duration::from_secs(3), async {
+        while TcpStream::connect(relay).await.is_err() {
+            assert!(!task.is_finished(), "relay stopped during startup");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("relay did not accept connections");
+
+    for mode in ["udp", "uot"] {
+        let mut client = Client::from_link(&link_to(relay, Some(public)), mode).await;
+        assert!(
+            client.wait_log("Connection established", Duration::from_secs(10)).await,
+            "relay over {mode}:\n{}", client.log_text(),
+        );
+        client.echo_through(echo, b"hello through relay").await;
+    }
+    task.abort();
+}
+
 /// The RTT the apps read is the path's, taken from ACKs: it is there once the
 /// session has carried data, on an idle loopback path the queue delay is nil,
 /// and the in-tunnel ping that feeds the queue delay has been answered.
