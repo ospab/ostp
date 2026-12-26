@@ -8,6 +8,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Fixed
+- Relay startup now requires both TCP and UDP listeners. UDP replies use the original listener, upstream resolution runs outside the receive loop, and both transports enforce concurrent session and admission limits across listeners.
+
 ## [0.5.1] - 2026-12-22
 
 ## [0.5.1-beta.2] - 2026-12-22

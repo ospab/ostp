@@ -441,11 +441,11 @@ Everything else — `listen`, `bind_ip`, `debug`/`log`, `outbound`, `api`, `fall
 
 `mode = "relay"`, `ostp init relay`. A relay node in front of an OSTP server. Clients point at the relay; the relay forwards every byte to a fixed upstream OSTP server unchanged. `Client -> relay -> target server`.
 
-**No authentication on the relay.** The relay makes no security decisions: no access keys, no handshake checks, nothing parsed or rewritten. Sessions are authenticated end-to-end by the target server (Noise with a PSK derived from `access_key`); anything that fails is dropped there. The relay holds no keys. It forwards only to one fixed upstream and returns replies only to the sender, so it is not a reflector; amplification is 1. `access_key`, `protocol`, `tls`, `dns`, `outbound`, `api`, `fallback`, `subscription`, `warp`, `overnet`, `local_access`, `server_info` are not read in relay mode.
+**No authentication on the relay.** The relay makes no security decisions: no access keys, no handshake checks, nothing parsed or rewritten. Sessions are authenticated end-to-end by the target server (Noise with a PSK derived from `access_key`); anything that fails is dropped there. The relay holds no keys. It forwards only to one fixed upstream and replies to the recorded client address. UDP response size depends on the upstream. `access_key`, `protocol`, `tls`, `dns`, `outbound`, `api`, `fallback`, `subscription`, `warp`, `overnet`, `local_access`, `server_info` are not read in relay mode.
 
-The relay does bound resource use: at most 4096 concurrent UDP sessions and 4096 concurrent TCP connections; new sessions are admitted at 200/s with a burst of 200; an idle UDP session is reclaimed after 120 s; upstream resolve timeout 5 s (UDP) / connect timeout 8 s (TCP).
+The relay does bound resource use: at most 4096 concurrent UDP sessions and 4096 concurrent TCP connections; each transport admits 200 new sessions per second with a burst of 200 across all listeners; an idle UDP session is reclaimed after 120 s; upstream resolve timeout 5 s (UDP) / connect timeout 8 s (TCP).
 
-**UDP.** One upstream socket per client `host:port`; the client's datagrams are forwarded verbatim; replies from the upstream go back to that client only. Session keyed by client address. Same listen port as TCP.
+**UDP.** One upstream socket per client `host:port`; the client's datagrams are forwarded verbatim; replies from the upstream go back to that client only. Sessions are isolated by listener and client address. Same listen port as TCP.
 
 **TCP.** Every incoming TCP connection is spliced byte-for-byte to `upstream_tcp`, `TCP_NODELAY` on both sides, no parsing. This carries plain UoT and TLS-on-TCP unchanged (the relay never sees inside TLS; the target's TLS listener terminates it).
 

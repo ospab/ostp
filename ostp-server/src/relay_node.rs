@@ -32,16 +32,16 @@
 //!
 //! What it does need is protection against being used as a resource sink, which
 //! is what the session cap and admission rate limit below are for. It forwards
-//! only to one fixed upstream and returns replies only to the sender, so it is
-//! not a reflector: the amplification factor is one.
+//! only to one fixed upstream. UDP return traffic is governed by that upstream.
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Semaphore};
+use tokio::task::JoinSet;
 
 /// Configuration for a relay node.
 #[derive(Debug, Clone)]
@@ -96,229 +96,174 @@ impl AdmissionLimiter {
     }
 }
 
-/// Entry point.
+/// Bind both transports on every address before starting any forwarding.
 pub async fn run_relay_node(cfg: RelayConfig) -> Result<()> {
-    let udp_cfg = cfg.clone();
-    tokio::spawn(async move {
-        if let Err(e) = run_udp_relay(udp_cfg).await {
-            tracing::error!("Relay UDP loop error: {e}");
-        }
-    });
+    anyhow::ensure!(!cfg.listen_addrs.is_empty(), "relay: no listen addresses");
+    let mut listeners = Vec::new();
+    for bind in &cfg.listen_addrs {
+        let tcp = TcpListener::bind(bind).await
+            .with_context(|| format!("relay: failed to bind TCP on {bind}"))?;
+        let addr = tcp.local_addr()?;
+        let udp = UdpSocket::bind(addr).await
+            .with_context(|| format!("relay: failed to bind UDP on {addr}"))?;
+        listeners.push((tcp, Arc::new(udp)));
+    }
 
-    run_tcp_relay(cfg).await
+    let udp_slots = Arc::new(Semaphore::new(MAX_UDP_SESSIONS));
+    let tcp_slots = Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS));
+    let udp_admission = Arc::new(Mutex::new(AdmissionLimiter::new()));
+    let tcp_admission = Arc::new(Mutex::new(AdmissionLimiter::new()));
+    let mut tasks = JoinSet::new();
+    for (tcp, udp) in listeners {
+        let addr = tcp.local_addr()?;
+        tracing::info!("Relay {addr}: TCP -> {}, UDP -> {}", cfg.upstream_tcp, cfg.upstream_udp);
+        tasks.spawn(serve_udp_relay(udp, cfg.upstream_udp.clone(), udp_slots.clone(), udp_admission.clone()));
+        tasks.spawn(serve_tcp_relay(tcp, cfg.upstream_tcp.clone(), tcp_slots.clone(), tcp_admission.clone()));
+    }
+
+    // Dropping the set also stops the other listeners and their sessions.
+    tasks.join_next().await.context("relay: no running listeners")???;
+    anyhow::bail!("relay: a listener stopped unexpectedly")
 }
 
-// ── UDP ──────────────────────────────────────────────────────────────────────
+const UDP_QUEUE: usize = 8;
 
-struct UdpSession {
-    upstream: Arc<UdpSocket>,
-    last_seen: Instant,
-}
-
-async fn run_udp_relay(cfg: RelayConfig) -> Result<()> {
-    // client address -> the upstream socket carrying that client's flow
-    let sessions: Arc<Mutex<HashMap<SocketAddr, UdpSession>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let limiter = Arc::new(Mutex::new(AdmissionLimiter::new()));
-
-    for bind_addr in &cfg.listen_addrs {
-        let sock = Arc::new(
-            UdpSocket::bind(bind_addr)
-                .await
-                .with_context(|| format!("relay: failed to bind UDP on {bind_addr}"))?,
-        );
-        tracing::info!("Relay UDP listening on {bind_addr} -> {}", cfg.upstream_udp);
-
-        let upstream_addr = cfg.upstream_udp.clone();
-        let sessions = sessions.clone();
-        let limiter = limiter.clone();
-
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 65535];
-            loop {
-                let (len, peer) = match sock.recv_from(&mut buf).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        tracing::warn!("Relay UDP recv error: {e}");
-                        continue;
-                    }
+async fn serve_udp_relay(
+    socket: Arc<UdpSocket>,
+    upstream: String,
+    slots: Arc<Semaphore>,
+    admission: Arc<Mutex<AdmissionLimiter>>,
+) -> Result<()> {
+    // Each listener owns its table so replies always use the original ingress.
+    let mut sessions = HashMap::<SocketAddr, mpsc::Sender<Vec<u8>>>::new();
+    let mut workers = JoinSet::new();
+    let mut buf = vec![0; 65535];
+    loop {
+        tokio::select! {
+            biased;
+            Some(done) = workers.join_next() => {
+                let peer = done.context("relay UDP worker failed")?;
+                sessions.remove(&peer);
+            }
+            packet = socket.recv_from(&mut buf) => {
+                let (len, peer) = match packet {
+                    Ok(packet) => packet,
+                    // Windows can report an ICMP error from a previous send here.
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(e) => return Err(e).context("relay: UDP receive failed"),
                 };
-
-                // Fast path: an established session just forwards.
-                {
-                    let mut map = sessions.lock().await;
-                    if let Some(session) = map.get_mut(&peer) {
-                        session.last_seen = Instant::now();
-                        let upstream = session.upstream.clone();
-                        drop(map);
-                        let _ = upstream.send(&buf[..len]).await;
-                        continue;
+                if let Some(tx) = sessions.get(&peer) {
+                    if let Ok(permit) = tx.try_reserve() {
+                        permit.send(buf[..len].to_vec());
                     }
+                    continue;
                 }
-
-                // New client: bounded by both a hard cap and an admission rate,
-                // so a flood of spoofed sources cannot exhaust sockets or tasks.
-                {
-                    let map = sessions.lock().await;
-                    if map.len() >= MAX_UDP_SESSIONS {
-                        continue;
-                    }
-                }
-                if !limiter.lock().await.try_admit() {
+                let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+                if !admission.lock().unwrap().try_admit() {
                     continue;
                 }
 
-                // This loop serves every client; a resolver that hangs must not
-                // hold them all.
-                let upstream = match tokio::time::timeout(Duration::from_secs(5), new_upstream_socket(&upstream_addr)).await {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => {
-                        tracing::warn!("Relay UDP: cannot reach upstream {upstream_addr}: {e}");
-                        continue;
+                let (tx, rx) = mpsc::channel(UDP_QUEUE);
+                let first = buf[..len].to_vec();
+                sessions.insert(peer, tx);
+                let socket = socket.clone();
+                let upstream = upstream.clone();
+                workers.spawn(async move {
+                    let _slot = slot;
+                    if let Err(e) = udp_session(socket, peer, &upstream, first, rx).await {
+                        tracing::debug!("Relay UDP session closed: {e}");
                     }
-                    Err(_) => {
-                        tracing::warn!("Relay UDP: resolving upstream {upstream_addr} timed out");
-                        continue;
-                    }
+                    peer
+                });
+            }
+        }
+    }
+}
+
+async fn udp_session(
+    listener: Arc<UdpSocket>,
+    peer: SocketAddr,
+    target: &str,
+    first: Vec<u8>,
+    mut packets: mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    let upstream = tokio::time::timeout(Duration::from_secs(5), new_upstream_socket(target))
+        .await.context("relay: UDP upstream resolution timed out")??;
+    upstream.send(&first).await?;
+    let mut buf = vec![0; 65535];
+    let idle = tokio::time::sleep(UDP_SESSION_IDLE);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            _ = &mut idle => return Ok(()),
+            packet = packets.recv() => {
+                let Some(packet) = packet else { return Ok(()) };
+                upstream.send(&packet).await?;
+            }
+            reply = upstream.recv(&mut buf) => {
+                let len = reply?;
+                listener.send_to(&buf[..len], peer).await?;
+            }
+        }
+        idle.as_mut().reset(tokio::time::Instant::now() + UDP_SESSION_IDLE);
+    }
+}
+
+async fn new_upstream_socket(upstream: &str) -> Result<UdpSocket> {
+    let mut addrs: Vec<_> = tokio::net::lookup_host(upstream).await
+        .with_context(|| format!("resolve upstream {upstream}"))?.collect();
+    // A UDP connect cannot confirm reachability. Prefer IPv4 for dual-stack
+    // names so an unavailable IPv6 route does not silently swallow traffic.
+    addrs.sort_by_key(SocketAddr::is_ipv6);
+    let mut last_error = None;
+    for addr in addrs {
+        let bind = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let result = async {
+            let socket = UdpSocket::bind(bind).await?;
+            socket.connect(addr).await?;
+            Ok::<_, std::io::Error>(socket)
+        }.await;
+        match result {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    match last_error {
+        Some(error) => Err(error).with_context(|| format!("connect to UDP upstream {upstream}")),
+        None => anyhow::bail!("upstream {upstream} resolved to no addresses"),
+    }
+}
+
+async fn serve_tcp_relay(
+    listener: TcpListener,
+    upstream: String,
+    slots: Arc<Semaphore>,
+    admission: Arc<Mutex<AdmissionLimiter>>,
+) -> Result<()> {
+    let mut workers = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            Some(done) = workers.join_next() => { done.context("relay TCP worker failed")?; }
+            accepted = listener.accept() => {
+                let (client, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionAborted => continue,
+                    Err(e) => return Err(e).context("relay: TCP accept failed"),
                 };
-
-                sessions.lock().await.insert(
-                    peer,
-                    UdpSession { upstream: upstream.clone(), last_seen: Instant::now() },
-                );
-
-                // Send the first datagram before the reader task exists: if the
-                // upstream is unreachable that task can remove the session the
-                // moment it starts, so it must not be looked up again here.
-                let _ = upstream.send(&buf[..len]).await;
-
-                // Reverse direction for this client.
-                let back_sock = sock.clone();
-                let sessions_rx = sessions.clone();
-                tokio::spawn(async move {
-                    let mut rbuf = vec![0u8; 65535];
-                    // This task holds the socket too, so reclaiming the entry
-                    // alone does not close it: the task has to notice, or each
-                    // idle session would leak a task and a descriptor outside
-                    // the MAX_UDP_SESSIONS count.
-                    let ours = |map: &HashMap<SocketAddr, UdpSession>| {
-                        map.get(&peer).is_some_and(|s| Arc::ptr_eq(&s.upstream, &upstream))
-                    };
-                    loop {
-                        match tokio::time::timeout(Duration::from_secs(30), upstream.recv(&mut rbuf)).await {
-                            Ok(Ok(n)) => {
-                                if back_sock.send_to(&rbuf[..n], peer).await.is_err() {
-                                    break;
-                                }
-                                if let Some(s) = sessions_rx.lock().await.get_mut(&peer) {
-                                    if Arc::ptr_eq(&s.upstream, &upstream) {
-                                        s.last_seen = Instant::now();
-                                    }
-                                }
-                            }
-                            Ok(Err(_)) => break,
-                            Err(_) => {
-                                if !ours(&*sessions_rx.lock().await) {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    // Only our own entry: the client may have a newer session.
-                    let mut map = sessions_rx.lock().await;
-                    if ours(&map) {
-                        map.remove(&peer);
+                let Ok(slot) = slots.clone().try_acquire_owned() else { continue };
+                if !admission.lock().unwrap().try_admit() {
+                    continue;
+                }
+                let upstream = upstream.clone();
+                workers.spawn(async move {
+                    let _slot = slot;
+                    if let Err(e) = splice_tcp(client, &upstream).await {
+                        crate::logs::relay_tcp_closed(peer, &e);
                     }
                 });
             }
-        });
-    }
-
-    // Reclaim idle sessions. The reader task of a reclaimed one notices at its
-    // next 30 s check and drops the upstream socket.
-    loop {
-        tokio::time::sleep(Duration::from_secs(30)).await;
-        let now = Instant::now();
-        let mut map = sessions.lock().await;
-        let before = map.len();
-        map.retain(|_, s| now.duration_since(s.last_seen) < UDP_SESSION_IDLE);
-        let reclaimed = before - map.len();
-        if reclaimed > 0 {
-            tracing::debug!("Relay UDP: reclaimed {reclaimed} idle session(s), {} active", map.len());
         }
-    }
-}
-
-/// One upstream socket per client, `connect`ed so replies can be read with
-/// `recv` and cannot come from anywhere else.
-async fn new_upstream_socket(upstream: &str) -> Result<Arc<UdpSocket>> {
-    // Resolve first, then bind the SAME address family. Binding "[::]:0" and
-    // connecting to an IPv4 upstream fails anywhere IPV6_V6ONLY defaults on
-    // (Windows, and many Linux configurations) — which is every deployment with
-    // an IPv4 target server, i.e. the common case.
-    let addr: SocketAddr = tokio::net::lookup_host(upstream)
-        .await
-        .with_context(|| format!("resolve upstream {upstream}"))?
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("upstream {upstream} resolved to no addresses"))?;
-
-    let bind: SocketAddr = if addr.is_ipv6() {
-        "[::]:0".parse().expect("valid literal")
-    } else {
-        "0.0.0.0:0".parse().expect("valid literal")
-    };
-
-    let sock = UdpSocket::bind(bind).await?;
-    sock.connect(addr)
-        .await
-        .with_context(|| format!("connect to upstream {addr}"))?;
-    Ok(Arc::new(sock))
-}
-
-// ── TCP (UoT) ────────────────────────────────────────────────────────────────
-
-async fn run_tcp_relay(cfg: RelayConfig) -> Result<()> {
-    let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-
-    for bind_addr in &cfg.listen_addrs {
-        let listener = TcpListener::bind(bind_addr)
-            .await
-            .with_context(|| format!("relay: failed to bind TCP on {bind_addr}"))?;
-        tracing::info!("Relay TCP (UoT) listening on {bind_addr} -> {}", cfg.upstream_tcp);
-        tokio::spawn(serve_tcp_relay(listener, cfg.upstream_tcp.clone(), live.clone()));
-    }
-
-    futures_util::future::pending::<()>().await;
-    Ok(())
-}
-
-/// Accepts on `listener` and splices every connection to `upstream`.
-async fn serve_tcp_relay(listener: TcpListener, upstream: String, live: Arc<std::sync::atomic::AtomicUsize>) {
-    loop {
-        let (client, peer) = match listener.accept().await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!("Relay TCP accept error: {e}");
-                continue;
-            }
-        };
-
-        use std::sync::atomic::Ordering;
-        if live.load(Ordering::Relaxed) >= MAX_TCP_CONNECTIONS {
-            // Close immediately rather than queueing unbounded work.
-            drop(client);
-            continue;
-        }
-        live.fetch_add(1, Ordering::Relaxed);
-
-        let upstream = upstream.clone();
-        let live = live.clone();
-        tokio::spawn(async move {
-            if let Err(e) = splice_tcp(client, &upstream).await {
-                crate::logs::relay_tcp_closed(peer, &e);
-            }
-            live.fetch_sub(1, Ordering::Relaxed);
-        });
     }
 }
 
@@ -348,6 +293,19 @@ async fn splice_tcp(mut client: TcpStream, upstream_addr: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn relay_fails_to_start_when_udp_port_is_taken() {
+        let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), run_relay_node(RelayConfig {
+            listen_addrs: vec![addr.to_string()],
+            upstream_tcp: addr.to_string(),
+            upstream_udp: addr.to_string(),
+        })).await.expect("relay must report a bind failure");
+        assert!(result.unwrap_err().to_string().contains("failed to bind UDP"));
+        assert!(TcpListener::bind(addr).await.is_ok(), "TCP listener was left open");
+    }
 
     /// The admission limiter is what replaced per-client authentication as the
     /// defence against resource abuse, so it has to actually stop admitting.
@@ -401,37 +359,26 @@ mod tests {
             }
         });
 
-        let relay_listen = {
-            let probe = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let a = probe.local_addr().unwrap();
-            drop(probe);
-            a
-        };
+        let slots = Arc::new(Semaphore::new(MAX_UDP_SESSIONS));
+        let admission = Arc::new(Mutex::new(AdmissionLimiter::new()));
+        let mut listeners = Vec::new();
+        for _ in 0..2 {
+            let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            listeners.push(relay.local_addr().unwrap());
+            tokio::spawn(serve_udp_relay(relay, upstream_addr.to_string(), slots.clone(), admission.clone()));
+        }
 
-        tokio::spawn(run_udp_relay(RelayConfig {
-            listen_addrs: vec![relay_listen.to_string()],
-            upstream_tcp: upstream_addr.to_string(),
-            upstream_udp: upstream_addr.to_string(),
-        }));
-        tokio::time::sleep(Duration::from_millis(150)).await;
-
-        // A plain OSTP-looking datagram: no credentials, no preamble.
+        // Reuse the same source address across both relay listeners.
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        client.send_to(b"opaque-payload", relay_listen).await.unwrap();
-
-        let mut buf = [0u8; 1500];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buf))
-            .await
-            .expect("relay did not deliver a reply within 3s")
-            .unwrap();
-
-        assert_eq!(
-            &buf[..n],
-            b"echo:opaque-payload",
-            "relay did not forward the payload verbatim in both directions"
-        );
+        for relay in listeners {
+            client.send_to(b"opaque-payload", relay).await.unwrap();
+            let mut buf = [0u8; 1500];
+            let (len, source) = tokio::time::timeout(Duration::from_secs(3), client.recv_from(&mut buf))
+                .await.expect("relay reply timed out").unwrap();
+            assert_eq!(source, relay);
+            assert_eq!(&buf[..len], b"echo:opaque-payload");
+        }
     }
-
     /// Same for TCP: bytes must cross unmodified in both directions, with no
     /// handshake demanded of the client.
     #[tokio::test]
@@ -457,7 +404,12 @@ mod tests {
         // wrong server and was reset.
         let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay_listen = relay.local_addr().unwrap();
-        tokio::spawn(serve_tcp_relay(relay, upstream_addr.to_string(), Default::default()));
+        tokio::spawn(serve_tcp_relay(
+            relay,
+            upstream_addr.to_string(),
+            Arc::new(Semaphore::new(MAX_TCP_CONNECTIONS)),
+            Arc::new(Mutex::new(AdmissionLimiter::new())),
+        ));
 
         let mut client = TcpStream::connect(relay_listen).await.unwrap();
         client.write_all(b"opaque-stream").await.unwrap();
