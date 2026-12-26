@@ -674,7 +674,7 @@ async function handleToggle() {
 
     clearError();
     if (!profiles.some(p => p.id === activeId)) {
-      showError('No profile is selected. Open Settings and add or choose one.');
+      showError('No profile selected. Add or choose a profile in Profiles.');
       return;
     }
     // A server that filters DNS is explained once, before the tunnel starts.
@@ -684,28 +684,28 @@ async function handleToggle() {
       const cur = profiles.find(p => p.id === asked.id);
       if (cur) { cur.dns_choice = choice; saveProfiles(profiles); }
     }
+    const startingProfile = profileSignature(activeId);
     const cfg = buildConfig();
-    if (!cfg) { showError('The selected profile is not valid. Open Settings and check it.'); return; }
+    if (!cfg) { showError('The selected profile is invalid. Check it in Profiles.'); return; }
     const socksBad = socksProblem(cfg.socks5_bind || '');
-    if (socksBad) { showError(socksBad + '. Change it in More settings.'); return; }
+    if (socksBad) { showError(socksBad + '. Change it under Settings → Connection.'); return; }
 
+    sessionProfile = startingProfile;
     setState('connecting');
     try {
       await invoke('save_config', { jsonContent: JSON.stringify(cfg, null, 2) });
       const ok = await invoke('start_tunnel');
       if (ok) {
-        sessionProfile = profileSignature(activeId);
         startPolling();
       } else {
         setState('disconnected');
-        showError('The connection did not start. The file ostp.log next to the app has details.');
+        showError('The connection did not start. Open Logs for details.');
       }
     } catch (err) {
       const msg = String(err?.message || err);
       if (msg === TIMEOUT_MSG) {
         // The core may still be finishing the start: keep polling the real
         // state instead of claiming "disconnected" while a tunnel comes up.
-        sessionProfile = profileSignature(activeId);
         startPolling();
         showError('The core is slow to answer; the status shows the real state.');
         return;
