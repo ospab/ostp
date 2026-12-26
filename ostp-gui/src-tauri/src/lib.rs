@@ -989,7 +989,18 @@ async fn start_proxy_in_process(
     let error_msg_clone = error_msg.clone();
 
     let handle = tokio::spawn(async move {
-        match ostp_client::runner::run_client_core(mapped, metrics_clone, shutdown_rx, Some(config_rx)).await {
+        let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<String>(128);
+        let log_app = app.clone();
+        let log_task = tokio::spawn(async move {
+            while let Some(message) = log_rx.recv().await {
+                let _ = log_app.emit("tunnel-log", message);
+            }
+        });
+        let result = ostp_client::runner::run_client_core_with_logs(
+            mapped, metrics_clone, shutdown_rx, Some(config_rx), Some(log_tx),
+        ).await;
+        log_task.abort();
+        match result {
             Ok(_) => Ok(()),
             Err(e) => {
                 let mut err_guard = error_msg_clone.lock().await;
@@ -1083,7 +1094,7 @@ async fn start_tun_via_helper(
                                 eprintln!("Helper error: {}", message);
                                 let _ = app.emit("tunnel-error", message);
                             }
-                            _ => {}
+                            HelperMsg::Log { message } => { let _ = app.emit("tunnel-log", message); }
                         }
                     }
                 }

@@ -11,8 +11,8 @@
     "windows": [
       {
         "title": "OSTP",
-        "width": 400,
-        "height": 720,
+        "width": 1040,
+        "height": 700,
         "minWidth": 360,
         "minHeight": 560,
         "resizable": true,

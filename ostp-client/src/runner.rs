@@ -190,8 +190,19 @@ pub async fn run_client(config: crate::config::ClientConfig) -> Result<()> {
 pub async fn run_client_core(
     config: crate::config::ClientConfig,
     metrics: Arc<BridgeMetrics>,
+    shutdown_rx_ext: watch::Receiver<bool>,
+    config_rx: Option<watch::Receiver<crate::config::ClientConfig>>,
+) -> Result<()> {
+    run_client_core_with_logs(config, metrics, shutdown_rx_ext, config_rx, None).await
+}
+
+/// Run the core with an optional bounded subscriber for GUI diagnostics.
+pub async fn run_client_core_with_logs(
+    config: crate::config::ClientConfig,
+    metrics: Arc<BridgeMetrics>,
     mut shutdown_rx_ext: watch::Receiver<bool>,
     config_rx: Option<watch::Receiver<crate::config::ClientConfig>>,
+    logs: Option<mpsc::Sender<String>>,
 ) -> Result<()> {
     use portable_atomic::Ordering;
 
@@ -208,7 +219,7 @@ pub async fn run_client_core(
         }
 
         let attempt_start = std::time::Instant::now();
-        let result = run_client_once(config.clone(), metrics.clone(), shutdown_rx_ext.clone(), config_rx.clone()).await;
+        let result = run_client_once(config.clone(), metrics.clone(), shutdown_rx_ext.clone(), config_rx.clone(), logs.clone()).await;
 
         if *shutdown_rx_ext.borrow() {
             // Shutdown was requested during (or right after) this attempt — honor it, don't retry.
@@ -224,6 +235,9 @@ pub async fn run_client_core(
             Err(RunError::Startup(e) | RunError::Closed(e)) => return Err(e),
             Err(RunError::Crashed(e)) => {
                 tracing::warn!("client run ended unexpectedly, will auto-reconnect: {e}");
+                if let Some(logs) = &logs {
+                    let _ = logs.try_send(format!("Client stopped unexpectedly. Reconnecting: {e}"));
+                }
             }
         }
 
@@ -263,6 +277,7 @@ async fn run_client_once(
     metrics: Arc<BridgeMetrics>,
     mut shutdown_rx_ext: watch::Receiver<bool>,
     mut config_rx: Option<watch::Receiver<crate::config::ClientConfig>>,
+    logs: Option<mpsc::Sender<String>>,
 ) -> std::result::Result<(), RunError> {
     #[cfg(target_os = "windows")]
     if config.mode == "tun" && !is_admin() {
@@ -354,6 +369,9 @@ async fn run_client_once(
                     if debug_enabled || is_essential_log(&text) {
                         log_to_core_file(&format!("[ostp] {text}"));
                         println!("[ostp] {text}");
+                        if let Some(logs) = &logs {
+                            let _ = logs.try_send(text);
+                        }
                     }
                 }
                 crate::app::UiEvent::Metrics { status, rtt_ms, queue_ms, .. } => {

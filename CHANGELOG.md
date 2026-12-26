@@ -8,6 +8,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Changed
+- Desktop now uses a sidebar and separate screens for connection, profiles, rooms, servers, network checks, logs and settings. The connection log includes live core events and can be filtered, paused and copied.
+
 ### Fixed
 - Relay startup now requires both TCP and UDP listeners. UDP replies use the original listener, upstream resolution runs outside the receive loop, and both transports enforce concurrent session and admission limits across listeners.
 

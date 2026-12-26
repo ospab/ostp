@@ -9,10 +9,19 @@
 <body>
   <div class="app-root">
 
-    <!-- Eagle watermark, behind every screen -->
-    <div class="watermark" aria-hidden="true">
-      <img src="assets/logo.png" alt="" />
-    </div>
+    <aside class="desktop-rail">
+      <div class="desktop-brand"><img src="assets/logo.png" alt="" />OSTP</div>
+      <nav class="desktop-nav" aria-label="OSTP">
+        <button type="button" class="nav-button" data-screen="home" aria-current="page">Connection</button>
+        <button type="button" class="nav-button" data-screen="settings">Profiles</button>
+        <button type="button" class="nav-button hidden" data-screen="rooms">Rooms</button>
+        <button type="button" class="nav-button" data-screen="servers">Servers</button>
+        <button type="button" class="nav-button" data-screen="prober">Network check</button>
+        <button type="button" class="nav-button" data-screen="logs">Logs</button>
+        <button type="button" class="nav-button" data-screen="more">Settings</button>
+      </nav>
+    </aside>
+    <div class="desktop-content">
 
     <!-- ── HOME SCREEN ──────────────────────────────────────── -->
     <div id="home-screen" class="screen active">
@@ -20,7 +29,7 @@
       <header class="topbar">
         <div class="brand">
           <div class="brand-dot" id="brand-dot"></div>
-          <span class="brand-name">OSTP</span>
+          <span class="brand-name">Connection</span>
         </div>
         <div class="topbar-right">
           <button id="btn-go-prober" class="icon-btn" aria-label="Network check" title="Network check">
@@ -37,24 +46,18 @@
         </div>
       </header>
 
-      <!-- Center stage -->
-      <main class="stage">
+      <div class="home-workspace">
+        <aside class="quick-profiles"><h2>Profiles</h2><div id="quick-profiles"></div></aside>
+        <main class="stage">
 
-        <div class="orbit-wrap">
-          <button id="btn-connect" class="power-btn" aria-label="Connect">
-            <div class="power-icon">
-              <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
-                <line x1="12" y1="2" x2="12" y2="12"/>
-              </svg>
-            </div>
-          </button>
-        </div>
-
-        <!-- Status text -->
         <div class="status-block">
           <div id="status-text" class="status-label" role="status">Disconnected</div>
-          <div id="uptime-text" class="status-sub">Press the button to connect</div>
+          <h1 id="current-profile" class="connection-title">Connection</h1>
+          <div id="uptime-text" class="status-sub"></div>
+        </div>
+        <div class="connection-actions">
+          <button id="btn-connect" class="power-btn" type="button">Connect</button>
+          <button id="btn-reconnect-idle" class="btn secondary hidden" type="button">Reconnect</button>
         </div>
 
         <!-- Error banner -->
@@ -103,7 +106,8 @@
           </div>
         </div>
 
-      </main>
+        </main>
+      </div>
 
       <!-- Total traffic bar -->
       <footer class="metrics-bar">
@@ -142,7 +146,7 @@
             <path d="M19 12H5M12 19l-7-7 7-7"/>
           </svg>
         </button>
-        <span class="topbar-title">Settings</span>
+        <span class="topbar-title">Profiles</span>
         <button id="btn-add-profile" class="icon-btn add-btn" aria-label="Add profile" title="Add profile" aria-haspopup="menu">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <line x1="12" y1="5" x2="12" y2="19"/>
@@ -153,7 +157,8 @@
 
       <div class="settings-body">
 
-        <!-- Shown when there are many profiles and subscriptions -->
+        <div class="profile-workspace">
+          <div class="profile-collection">
         <div id="profile-search-row" class="profile-search hidden">
           <input id="profile-search" class="field-input compact" type="search" maxlength="100" spellcheck="false"
                  placeholder="Search by name or server" aria-label="Search profiles and subscriptions by name or server" />
@@ -176,9 +181,44 @@
           </div>
         </div>
 
-        <!-- Client settings -->
-        <div class="section-divider"><span>Connection</span></div>
+          </div>
+          <aside class="profile-inspector" aria-label="Selected profile">
+            <h2 id="profile-inspector-name">No profile selected</h2>
+            <p id="profile-inspector-endpoint"></p>
+            <p id="profile-inspector-transport"></p>
+            <div class="inspector-actions">
+              <button id="profile-inspector-edit" class="btn secondary" type="button">Edit</button>
+              <button id="profile-inspector-share" class="btn secondary" type="button">Share</button>
+            </div>
+          </aside>
+        </div>
+        <button id="btn-go-more" class="wide-btn" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+          More settings
+        </button>
+      </div> <!-- settings-body -->
+    </div> <!-- settings-screen -->
 
+    <!-- ── MORE SETTINGS SCREEN ─────────────────────────────── -->
+    <!-- Everything that is not profiles, subscriptions or the connection. Toggle inputs get their accessible name from the row text in main.js. -->
+    <div id="more-screen" class="screen">
+      <header class="topbar">
+        <button id="btn-more-back" class="icon-btn" aria-label="Back" title="Back">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M19 12H5M12 19l-7-7 7-7"/>
+          </svg>
+        </button>
+        <span class="topbar-title">Settings</span>
+        <span class="topbar-spacer"></span>
+      </header>
+      <div class="settings-body">
+        <div class="tabs settings-tabs" role="tablist" aria-label="Settings">
+          <button type="button" class="tab active" role="tab" data-setting-tab="connection" aria-selected="true">Connection</button>
+          <button type="button" class="tab" role="tab" data-setting-tab="routing" aria-selected="false">Routing</button>
+          <button type="button" class="tab" role="tab" data-setting-tab="general" aria-selected="false">General</button>
+          <button type="button" class="tab" role="tab" data-setting-tab="updates" aria-selected="false">Updates</button>
+        </div>
+        <section data-setting-panel="connection" role="tabpanel">
         <div class="client-settings-card">
 
           <div class="toggle-row">
@@ -220,31 +260,8 @@
 
         </div> <!-- client-settings-card -->
 
-        <button id="btn-go-more" class="wide-btn" type="button">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-          More settings
-        </button>
-      </div> <!-- settings-body -->
-    </div> <!-- settings-screen -->
-
-    <!-- ── MORE SETTINGS SCREEN ─────────────────────────────── -->
-    <!-- Everything that is not profiles, subscriptions or the connection. Toggle inputs get their accessible name from the row text in main.js. -->
-    <div id="more-screen" class="screen">
-      <header class="topbar">
-        <button id="btn-more-back" class="icon-btn" aria-label="Back" title="Back">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M19 12H5M12 19l-7-7 7-7"/>
-          </svg>
-        </button>
-        <span class="topbar-title">More settings</span>
-        <span class="topbar-spacer"></span>
-      </header>
-      <div class="settings-body">
-        <button id="btn-go-servers" class="wide-btn" type="button">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
-          Servers
-        </button>
-
+        </section>
+        <section data-setting-panel="routing" role="tabpanel" class="hidden">
         <div class="client-settings-card">
           <div class="section-divider-mini"><span>Exclusions</span></div>
           <p class="field-hint" style="margin: 0 14px 4px;">Traffic to these goes outside the VPN. Separate entries with commas or new lines.</p>
@@ -264,7 +281,10 @@
             <textarea id="in-ex-procs" class="field-input mono" placeholder="chrome.exe, spotify.exe" rows="2" spellcheck="false"></textarea>
           </div>
 
-          <div class="section-divider-mini"><span>Application</span></div>
+        </div>
+        </section>
+        <section data-setting-panel="general" role="tabpanel" class="hidden">
+        <div class="client-settings-card">
 
           <div class="toggle-row" style="border-top:none;">
             <div class="toggle-text">
@@ -284,28 +304,6 @@
             </div>
             <label class="toggle">
               <input type="checkbox" id="in-launch-startup" />
-              <span class="toggle-track"><span class="toggle-thumb"></span></span>
-            </label>
-          </div>
-
-          <div class="toggle-row" style="border-top:none;">
-            <div class="toggle-text">
-              <span class="toggle-name">Check for updates at start</span>
-              <span class="toggle-hint">Looks for stable and beta releases when the app opens</span>
-            </div>
-            <label class="toggle">
-              <input type="checkbox" id="in-update-check" checked />
-              <span class="toggle-track"><span class="toggle-thumb"></span></span>
-            </label>
-          </div>
-
-          <div class="toggle-row" style="border-top:none;">
-            <div class="toggle-text">
-              <span class="toggle-name">Use the tunnel for subscriptions and updates</span>
-              <span class="toggle-hint">Update subscriptions and check for updates through the tunnel when connected, so your provider and GitHub do not see where the requests go. When the tunnel is off they go direct. If the tunnel is on but the request fails, you get an error and it is not sent direct.</span>
-            </div>
-            <label class="toggle">
-              <input type="checkbox" id="in-via-tunnel" />
               <span class="toggle-track"><span class="toggle-thumb"></span></span>
             </label>
           </div>
@@ -368,10 +366,43 @@
           </div>
         </div>
 
+        </section>
+        <section data-setting-panel="updates" role="tabpanel" class="hidden">
+        <div class="client-settings-card">
+          <div class="toggle-row" style="border-top:none;">
+            <div class="toggle-text">
+              <span class="toggle-name">Check for updates at start</span>
+              <span class="toggle-hint">Looks for stable and beta releases when the app opens</span>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="in-update-check" checked />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            </label>
+          </div>
+
+          <div class="toggle-row" style="border-top:none;">
+            <div class="toggle-text">
+              <span class="toggle-name">Use the tunnel for subscriptions and updates</span>
+              <span class="toggle-hint">Update subscriptions and check for updates through the tunnel when connected, so your provider and GitHub do not see where the requests go. When the tunnel is off they go direct. If the tunnel is on but the request fails, you get an error and it is not sent direct.</span>
+            </div>
+            <label class="toggle">
+              <input type="checkbox" id="in-via-tunnel" />
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            </label>
+          </div>
+
+        </div>
         <div class="app-version">
           <span id="app-version">OSTP GUI</span>
           <button id="btn-check-updates" class="btn secondary compact-btn" type="button">Check for updates now</button>
         </div>
+        </section>
+        <button id="btn-go-servers" class="wide-btn" type="button">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
+          Servers
+        </button>
+
+
       </div>
     </div>
 
@@ -424,7 +455,8 @@
         <p id="rooms-note" class="card-note rooms-note hidden"></p>
 
         <!-- Inside a room -->
-        <div id="rooms-current" class="hidden">
+        <div id="rooms-current" class="room-workspace hidden">
+          <div>
           <div class="section-divider"><span id="room-cur-name"></span></div>
           <p id="room-cur-state" class="card-note hidden"></p>
           <div class="kv-card">
@@ -435,22 +467,28 @@
             <div class="kv-row"><span class="k">Your name</span><span class="v" id="room-cur-me">-</span></div>
             <div class="kv-row"><span class="k">Passes</span><span class="v" id="room-cur-ports">everything</span></div>
           </div>
-          <div class="section-divider"><span>Members</span></div>
-          <div id="room-members" class="kv-card"></div>
           <div class="prober-actions">
             <button id="btn-room-leave" class="btn secondary" type="button">Leave room</button>
             <button id="btn-room-passwd" class="btn secondary hidden" type="button">Change password</button>
             <button id="btn-room-delete" class="btn danger hidden" type="button">Delete room</button>
           </div>
+          </div>
+          <div>
+            <div class="section-divider"><span>Members</span></div>
+            <div id="room-members" class="kv-card"></div>
+          </div>
         </div>
 
         <!-- Not in a room -->
-        <div id="rooms-lobby" class="hidden">
+        <div id="rooms-lobby" class="room-workspace hidden">
+          <div>
           <div class="section-divider"><span>Rooms on this server</span></div>
           <div id="rooms-list" class="kv-card"></div>
           <p id="rooms-empty" class="empty-note hidden">No room is listed. Join one by its name below.</p>
+          </div>
 
-          <div class="section-divider"><span>Join by name</span></div>
+          <div>
+          <details class="room-form"><summary>Join by name</summary>
           <div class="field-group">
             <label class="field-label" for="room-join-name">Room name</label>
             <input id="room-join-name" class="field-input" type="text" maxlength="32" spellcheck="false" autocomplete="off" />
@@ -460,9 +498,11 @@
             <input id="room-join-pass" class="field-input" type="password" maxlength="256" autocomplete="off" />
           </div>
           <div class="prober-actions"><button id="btn-room-join" class="btn primary" type="button">Join room</button></div>
+          </details>
 
           <div id="rooms-create-block">
-            <div class="section-divider"><span>Make a room</span></div>
+            <details class="room-form">
+            <summary>Create room</summary>
             <div class="field-group">
               <label class="field-label" for="room-new-name">Room name</label>
               <input id="room-new-name" class="field-input" type="text" maxlength="32" spellcheck="false" autocomplete="off" />
@@ -482,7 +522,9 @@
                 <span class="toggle-track"><span class="toggle-thumb"></span></span>
               </label>
             </div>
-            <div class="prober-actions"><button id="btn-room-create" class="btn primary" type="button">Make room</button></div>
+            <div class="prober-actions"><button id="btn-room-create" class="btn primary" type="button">Create room</button></div>
+            </details>
+          </div>
           </div>
         </div>
       </div>
@@ -584,6 +626,21 @@
         <button class="tab" role="tab" aria-selected="false" data-tab="manage">Manage</button>
       </div>
       <div class="settings-body" id="server-body"></div>
+    </div>
+
+    <section id="logs-screen" class="screen">
+      <header class="topbar"><h1 class="topbar-title">Logs</h1></header>
+      <div class="log-tools">
+        <input id="log-search" class="field-input compact" type="search" aria-label="Search logs" placeholder="Search logs" />
+        <select id="log-level" class="field-input compact" aria-label="Filter logs">
+          <option value="all">All events</option><option value="errors">Errors and warnings</option>
+        </select>
+        <button id="log-pause" type="button" class="btn secondary" aria-pressed="false">Pause</button>
+        <button id="log-copy" type="button" class="btn secondary">Copy</button>
+        <button id="log-clear" type="button" class="btn secondary">Clear</button>
+      </div>
+      <div id="log-list" class="log-list" tabindex="0" aria-label="Connection log"></div>
+    </section>
     </div>
 
     <!-- ── ADD PROFILE DROPDOWN ─────────────────────────────── -->

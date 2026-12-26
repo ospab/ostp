@@ -68,17 +68,89 @@ a { text-decoration: none; }
 .app-root {
   position: relative;
   width: 100%;
-  /* The window is resizable so users on desktops where the toolkit does not
-     apply our DPI scaling (WebKitGTK on HiDPI Linux renders the configured
-     size as raw pixels, giving a postage-stamp window) can size it themselves.
-     Capping and centring the column keeps the intended narrow layout instead of
-     stretching controls across a wide window. */
-  max-width: 460px;
   margin: 0 auto;
   height: 100%;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   overflow: hidden;
+}
+
+.desktop-rail {
+  flex: 0 0 148px;
+  min-width: 0;
+  background: #111;
+  padding: 18px 10px;
+  border-right: 1px solid var(--c-card-border);
+  overflow: auto;
+}
+.desktop-brand { display: flex; align-items: center; gap: 8px; padding: 3px 8px 18px; font-size: 19px; font-weight: 650; }
+.desktop-brand img { width: 30px; height: 30px; object-fit: contain; mix-blend-mode: screen; }
+.desktop-nav { display: flex; flex-direction: column; gap: 4px; }
+.nav-button, .quick-profile {
+  border-radius: var(--r-xs);
+  padding: 9px 10px;
+  text-align: left;
+  color: var(--c-txt-2);
+  transition: background-color var(--t-fast), color var(--t-fast);
+}
+.nav-button:hover, .quick-profile:hover { color: var(--c-txt-1); background: var(--c-card-hover); }
+.nav-button[aria-current="page"], .quick-profile[aria-pressed="true"] { color: var(--c-txt-1); background: var(--c-card-hover); }
+.desktop-content { position: relative; flex: 1; min-width: 0; }
+.home-workspace { display: grid; grid-template-columns: minmax(140px, 210px) minmax(0, 1fr); flex: 1; min-height: 0; }
+.quick-profiles { border-right: 1px solid var(--c-card-border); padding: 16px 10px 12px 0; overflow: auto; }
+.quick-profiles h2 { font-size: 0.86rem; padding: 0 10px 10px; }
+.quick-profile { display: block; width: 100%; overflow-wrap: anywhere; }
+.home-workspace .stage { min-width: 0; min-height: 0; padding: 14px; overflow: auto; }
+.connection-title { font-size: clamp(1.55rem, 3.6vw, 2.8rem); line-height: 1.15; overflow-wrap: anywhere; }
+.connection-actions { display: flex; flex-direction: column; align-items: center; gap: 7px; }
+#home-screen .power-btn {
+  flex-shrink: 0; width: auto; min-width: 148px; height: auto; min-height: 40px;
+  border-radius: var(--r-sm); padding: 9px 16px;
+  background: var(--c-accent); border-color: var(--c-accent); color: var(--c-bg); font-weight: 650;
+  animation: none;
+}
+#home-screen .power-btn.connecting { background: var(--c-card-hover); color: var(--c-txt-1); border-color: var(--c-card-border); }
+#home-screen .power-btn:active { transform: translateY(1px); }
+#home-screen .status-label.is-connected { color: var(--c-green); }
+.profile-workspace { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(176px, 1fr); gap: 22px; align-items: start; }
+.profile-collection { min-width: 0; }
+.profile-inspector { position: sticky; top: 0; min-width: 0; padding: 12px 0 12px 18px; border-left: 1px solid var(--c-card-border); }
+.profile-inspector h2 { font-size: 1.15rem; overflow-wrap: anywhere; margin-bottom: 8px; }
+.profile-inspector p { color: var(--c-txt-2); overflow-wrap: anywhere; margin-bottom: 6px; }
+.inspector-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.room-form { border: 1px solid var(--c-card-border); border-radius: var(--r-sm); padding: 10px 12px; margin: 12px 0; }
+.room-form summary { cursor: pointer; font-weight: 600; }
+.room-form[open] summary { margin-bottom: 12px; }
+.room-workspace { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.subscription-actions summary { display: grid; place-items: center; list-style: none; cursor: pointer; }
+.subscription-actions summary::-webkit-details-marker { display: none; }
+.subscription-menu { display: flex; gap: 3px; margin-top: 4px; background: var(--c-surface); }
+.settings-tabs { margin-bottom: 12px; flex-wrap: wrap; }
+.log-tools { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
+.log-tools .field-input { width: auto; min-width: 0; }
+#log-search { flex: 1 1 135px; }
+.log-list { flex: 1; min-height: 0; overflow: auto; user-select: text; font-family: var(--font-mono); }
+.log-row { display: grid; grid-template-columns: 9ch 5ch minmax(0, 1fr); gap: 10px; padding: 8px 3px; border-bottom: 1px solid var(--c-card-border); font-size: 0.8rem; }
+.log-row time, .log-info > span:nth-child(2) { color: var(--c-txt-2); }
+.log-row span:last-child { white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-error > span:nth-child(2) { color: var(--c-red); }
+.log-warn > span:nth-child(2) { color: var(--c-amber); }
+@media (min-width: 760px) {
+  #settings-screen .profile-card .profile-actions { display: none; }
+  #btn-go-prober, #btn-go-settings, #btn-go-more, #btn-go-servers { display: none; }
+}
+@media (max-width: 759px) {
+  .app-root { flex-direction: column; }
+  .desktop-rail { flex-basis: auto; border-right: 0; border-bottom: 1px solid var(--c-card-border); padding: 5px 8px; }
+  .desktop-brand { display: none; }
+  .desktop-nav { flex-direction: row; overflow: auto; white-space: nowrap; }
+  .home-workspace, .profile-workspace, .room-workspace { display: block; }
+  .quick-profiles, .profile-inspector { display: none; }
+  .home-workspace .stage { height: 100%; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .screen.active { animation: screen-enter 130ms ease-out; }
+  @keyframes screen-enter { from { opacity: 0.65; } to { opacity: 1; } }
 }
 
 /* ── Eagle watermark ─────────────────────────────────────────────────── */

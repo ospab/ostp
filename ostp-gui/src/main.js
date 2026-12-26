@@ -318,6 +318,7 @@ function showToast(msg, variant = '') {
 // The banner stays until the next connection attempt: a failure that
 // disappears after a few seconds is easy to miss and impossible to copy.
 function showError(msg) {
+  appendLog('error', msg);
   errorBanner.textContent = msg;
   errorBanner.classList.remove('hidden');
   btnConnect.classList.add('error');
@@ -362,18 +363,20 @@ function onTunnelError(msg) {
 function setState(next) {
   if (appState === next) return;
   appState = next;
+  appendLog('info', { disconnected: 'Disconnected', connecting: 'Connecting', connected: 'Connected' }[next]);
 
   btnConnect.className = 'power-btn';
   brandDot.className   = 'brand-dot';
   statusText.className = 'status-label';
   btnConnect.setAttribute('aria-label',
     next === 'disconnected' ? 'Connect' : next === 'connecting' ? 'Connecting' : 'Disconnect');
+  btnConnect.textContent = next === 'disconnected' ? 'Connect' : next === 'connecting' ? 'Cancel' : 'Disconnect';
 
   if (next === 'disconnected') {
     sessionProfile = null;
     infoRequested = false;
     statusText.textContent = 'Disconnected';
-    uptimeText.textContent  = 'Press the button to connect';
+    uptimeText.textContent  = '';
     connInfo.classList.add('hidden');
     metricDown.textContent = liveDown.textContent = '0 B';
     metricUp.textContent   = liveUp.textContent   = '0 B';
@@ -403,7 +406,7 @@ function setState(next) {
     statusText.classList.add('is-connected');
     statusText.textContent = 'Connected';
 
-    const active = profiles.find(p => p.id === activeId);
+    const active = (sessionProfile && JSON.parse(sessionProfile)) || profiles.find(p => p.id === activeId);
     if (active) {
       serverBadge.textContent = active.server;
       connInfo.classList.remove('hidden');
@@ -423,6 +426,7 @@ function setState(next) {
   updateReconnectNotice();
   // The Rooms button of a subscription exists only while connected.
   if (settingsScreen.classList.contains('active')) renderSubs();
+  updateRoomsNavigation();
 }
 
 // ── POLLING ───────────────────────────────────────────────────────────
@@ -622,6 +626,10 @@ function updateReconnectNotice() {
   const changed = appState !== 'disconnected' && sessionProfile !== null
     && sessionProfile !== profileSignature(activeId);
   $('reconnect-notice').classList.toggle('hidden', !changed);
+  $('btn-reconnect-idle').classList.toggle('hidden', changed || appState !== 'connected');
+  const active = (appState !== 'disconnected' && sessionProfile && JSON.parse(sessionProfile))
+    || profiles.find(p => p.id === activeId);
+  $('current-profile').textContent = active?.name || active?.server || 'Connection';
 }
 
 // Stop and start again with the selected profile. One tunnel cannot hold
@@ -631,7 +639,9 @@ async function reconnect() {
   if (toggleBusy || appState === 'disconnected') return;
   const btn = $('btn-reconnect');
   const label = $('btn-reconnect-label');
+  const idle = $('btn-reconnect-idle');
   btn.disabled = true;
+  idle.disabled = true;
   btn.classList.add('busy');
   label.textContent = 'Reconnecting';
   try {
@@ -639,6 +649,7 @@ async function reconnect() {
     if (appState === 'disconnected') await handleToggle();
   } finally {
     btn.disabled = false;
+    idle.disabled = false;
     btn.classList.remove('busy');
     label.textContent = 'Reconnect';
   }
@@ -714,7 +725,9 @@ function showScreen(name) {
   const screens = {
     home: homeScreen, settings: settingsScreen, more: $('more-screen'), prober: $('prober-screen'),
     welcome: $('welcome-screen'), servers: $('servers-screen'), server: $('server-screen'), rooms: $('rooms-screen'),
+    logs: $('logs-screen'),
   };
+  if (name !== 'rooms') stopRoomsPoll();
   Object.values(screens).forEach(s => s.classList.remove('active'));
   if (name === 'settings') {
     loadSettingsIntoForm();
@@ -730,6 +743,11 @@ function showScreen(name) {
   }
   const target = screens[name] || homeScreen;
   target.classList.add('active');
+  document.querySelectorAll('.nav-button').forEach(button => {
+    if (button.dataset.screen === (name === 'server' ? 'servers' : name)) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
+  if (name === 'logs') renderLogs(true);
   // The screen the focus was on is gone; start from this one.
   (target === homeScreen ? btnConnect : target.querySelector('button'))?.focus({ preventScroll: true });
 }
@@ -933,7 +951,56 @@ function renderProfiles() {
     manual.filter(p => !q || profileMatches(p, q)).forEach(p => profileList.appendChild(profileCard(p)));
   }
   renderSubs();
+  renderDesktopProfiles();
   updateReconnectNotice();
+}
+
+function selectProfile(profile) {
+  if (profile.id === activeId) return;
+  activeId = profile.id;
+  saveActiveId(activeId);
+  renderProfiles();
+  persistConfig();
+  if (appState !== 'disconnected') showToast('Reconnect to switch profiles');
+}
+
+function renderDesktopProfiles() {
+  const active = profiles.find(profile => profile.id === activeId);
+  $('profile-inspector-name').textContent = active?.name || active?.server || 'No profile selected';
+  $('profile-inspector-endpoint').textContent = active?.server || '';
+  $('profile-inspector-transport').textContent = active ? transportLabel(active) : '';
+  $('profile-inspector-edit').disabled = $('profile-inspector-share').disabled = !active;
+  const quick = $('quick-profiles');
+  quick.replaceChildren();
+  const visible = profiles.slice(0, 7);
+  if (active && !visible.includes(active)) visible[visible.length - 1] = active;
+  for (const profile of visible) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'quick-profile';
+    button.setAttribute('aria-pressed', String(profile.id === activeId));
+    button.textContent = profile.name || profile.server;
+    button.addEventListener('click', () => {
+      selectProfile(profile);
+      quick.querySelector('[aria-pressed="true"]')?.focus();
+    });
+    quick.append(button);
+  }
+  if (profiles.length > visible.length || !visible.length) {
+    const more = document.createElement('button');
+    more.type = 'button';
+    more.className = 'quick-profile';
+    more.textContent = visible.length ? 'All profiles' : 'Add a profile';
+    more.addEventListener('click', () => {
+      showScreen('settings');
+      if (!visible.length) btnAddProfile.click();
+    });
+    quick.append(more);
+  }
+}
+
+function transportLabel(profile) {
+  return profile.transport === 'uot' ? (profile.tls ? 'UoT · TLS' : 'UoT') : 'UDP';
 }
 
 // `unavailable`: why the profile cannot connect now (its key expired), or ''.
@@ -965,13 +1032,7 @@ function profileCard(p, { compact = false, unavailable = '' } = {}) {
     `;
 
     // Select the profile on a click or Enter/Space (not on the action buttons)
-    const select = () => {
-      activeId = p.id;
-      saveActiveId(activeId);
-      renderProfiles();
-      persistConfig();
-      if (appState !== 'disconnected') showToast('The connection keeps using the previous profile. Reconnect on the main screen to switch');
-    };
+    const select = () => selectProfile(p);
     card.addEventListener('click', e => {
       if (e.target.closest('.profile-action-btn')) return;
       select();
@@ -1557,6 +1618,7 @@ function keyChangeNotice(id) {
 
 function renderSubs() {
   const subs = loadSubs();
+  updateRoomsNavigation(subs);
   $('sub-section').style.display = subs.length ? '' : 'none';
   const list = $('sub-list');
   list.innerHTML = '';
@@ -1586,16 +1648,21 @@ function renderSubs() {
       actions: `
         ${roomsButtonVisible({ connected: appState === 'connected', sessionSubId: sessionSubId(), subId: s.id, info: s.serverInfo })
           ? `<button class="profile-action-btn sub-rooms" title="Rooms" aria-label="Rooms">${ICON_PEOPLE}</button>` : ''}
-        <button class="profile-action-btn sub-info" title="Server information">${ICON_INFO}</button>
         <button class="profile-action-btn sub-refresh${refreshing.has(s.id) ? ' spinning' : ''}" title="Update subscription now">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
         </button>
+        <details class="subscription-actions">
+          <summary class="profile-action-btn" aria-label="Subscription actions" title="Subscription actions">···</summary>
+          <div class="subscription-menu">
+        <button class="profile-action-btn sub-info" title="Server information">${ICON_INFO}</button>
         <button class="profile-action-btn sub-share" title="Share subscription (QR)">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM18 18h3v3h-3z"/></svg>
         </button>
         <button class="profile-action-btn sub-remove" title="Remove subscription">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
-        </button>`,
+        </button>
+          </div>
+        </details>`,
     });
     if (expired) card.classList.add('expired');
     card.querySelector('.sub-rooms')?.addEventListener('click', () => showScreen('rooms'));
@@ -1620,6 +1687,15 @@ function renderSubs() {
     none.textContent = `Nothing named like "${$('profile-search').value.trim()}".`;
     list.appendChild(none);
   }
+}
+
+function updateRoomsNavigation(subs = loadSubs()) {
+  const id = sessionSubId();
+  const sub = subs.find(item => item.id === id);
+  const visible = !!sub && roomsButtonVisible({
+    connected: appState === 'connected', sessionSubId: id, subId: sub.id, info: sub.serverInfo,
+  });
+  document.querySelector('[data-screen="rooms"]').classList.toggle('hidden', !visible);
 }
 
 // ── ROOMS ─────────────────────────────────────────────────────────────
@@ -2528,8 +2604,95 @@ function updateClientVisibility() {
   if (container) container.style.display = (showRtt || showSpeed) ? 'flex' : 'none';
 }
 
+const desktopLogs = [];
+const desktopLogLimit = 600;
+let logPaused = false;
+let logFrame = null;
+let displayedLogs = [];
+
+function appendLog(level, value) {
+  let message = String(value).replace(/ostp:\/\/[^\s]+/gi, '[OSTP link]')
+    .replace(/https?:\/\/[^\s]+/gi, '[URL]');
+  for (const profile of profiles) {
+    if (profile.key) message = message.replaceAll(profile.key, '[access key]');
+  }
+  message = message.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '').slice(0, 2048);
+  if (!message) return;
+  desktopLogs.push({ level, message, time: new Date().toLocaleTimeString() });
+  if (desktopLogs.length > desktopLogLimit) desktopLogs.shift();
+  if (logPaused || !$('logs-screen').classList.contains('active') || logFrame !== null) return;
+  logFrame = requestAnimationFrame(() => { logFrame = null; renderLogs(); });
+}
+
+function renderLogs(force = false) {
+  const list = $('log-list');
+  if (logPaused && !force) return;
+  const follow = list.scrollHeight - list.clientHeight - list.scrollTop < 28;
+  const query = $('log-search').value.trim().toLowerCase();
+  const errors = $('log-level').value === 'errors';
+  displayedLogs = desktopLogs.filter(event =>
+    (!errors || event.level !== 'info') && event.message.toLowerCase().includes(query));
+  const fragment = document.createDocumentFragment();
+  for (const entry of displayedLogs) {
+    const row = document.createElement('div');
+    row.className = 'log-row log-' + entry.level;
+    for (const [tag, value] of [['time', entry.time], ['span', entry.level.toUpperCase()], ['span', entry.message]]) {
+      const el = document.createElement(tag);
+      el.textContent = value;
+      row.append(el);
+    }
+    fragment.append(row);
+  }
+  if (!displayedLogs.length) {
+    const empty = document.createElement('p');
+    empty.className = 'empty-note';
+    empty.textContent = desktopLogs.length ? 'No matching events' : 'No connection events yet';
+    fragment.append(empty);
+  }
+  list.replaceChildren(fragment);
+  if (follow || force) list.scrollTop = list.scrollHeight;
+}
+
+function setupDesktopNavigation() {
+  document.querySelectorAll('.nav-button').forEach(button => {
+    button.addEventListener('click', () => showScreen(button.dataset.screen));
+  });
+  document.querySelectorAll('[data-setting-tab]').forEach(button => {
+    button.addEventListener('click', () => {
+      document.querySelectorAll('[data-setting-tab]').forEach(tab => {
+        tab.classList.toggle('active', tab === button);
+        tab.setAttribute('aria-selected', String(tab === button));
+      });
+      document.querySelectorAll('[data-setting-panel]').forEach(panel => {
+        panel.classList.toggle('hidden', panel.dataset.settingPanel !== button.dataset.settingTab);
+      });
+    });
+  });
+  $('profile-inspector-edit').addEventListener('click', () => { if (activeId) openProfileEditor(activeId); });
+  $('profile-inspector-share').addEventListener('click', () => { if (activeId) openShare(activeId); });
+  $('log-search').addEventListener('input', () => renderLogs(true));
+  $('log-level').addEventListener('change', () => renderLogs(true));
+  $('log-pause').addEventListener('click', event => {
+    logPaused = !logPaused;
+    event.currentTarget.textContent = logPaused ? 'Resume' : 'Pause';
+    event.currentTarget.setAttribute('aria-pressed', String(logPaused));
+    if (!logPaused) renderLogs(true);
+  });
+  $('log-clear').addEventListener('click', () => { desktopLogs.length = 0; renderLogs(true); });
+  $('log-copy').addEventListener('click', async () => {
+    if (!displayedLogs.length) return;
+    try {
+      await navigator.clipboard.writeText(displayedLogs.map(e => `${e.time} [${e.level.toUpperCase()}] ${e.message}`).join('\n'));
+      showToast('Visible logs copied', 'ok');
+    } catch {
+      showToast('Could not copy logs', 'error');
+    }
+  });
+}
+
 // ── INIT ──────────────────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', async () => {
+  setupDesktopNavigation();
 
   // Render profiles
   renderProfiles();
@@ -2557,6 +2720,12 @@ window.addEventListener('DOMContentLoaded', async () => {
   if (window.__TAURI__?.event) {
     const { listen } = window.__TAURI__.event;
     listen('tunnel-error', evt => onTunnelError(String(evt.payload)));
+    listen('tunnel-log', evt => {
+      const message = String(evt.payload);
+      const level = /\b(failed|error|refused)\b/i.test(message) ? 'error'
+        : /\b(warn|timeout|retry|reconnect)\w*\b/i.test(message) ? 'warn' : 'info';
+      appendLog(level, message);
+    });
     listen('tray_connect', () => { if (appState === 'disconnected') handleToggle(); });
     listen('tray_disconnect', () => { if (appState !== 'disconnected') handleToggle(); });
     // Quit from the tray was refused because a server job is running.
@@ -2576,6 +2745,7 @@ window.addEventListener('DOMContentLoaded', async () => {
 
   btnConnect.addEventListener('click', handleToggle);
   $('btn-reconnect').addEventListener('click', reconnect);
+  $('btn-reconnect-idle').addEventListener('click', reconnect);
   btnGoSettings.addEventListener('click', () => showScreen('settings'));
   $('btn-go-servers').addEventListener('click', () => showScreen('servers'));
   $('btn-go-more').addEventListener('click', () => showScreen('more'));

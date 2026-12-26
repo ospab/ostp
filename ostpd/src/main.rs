@@ -263,7 +263,20 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                 let shutdown_rx_for_core = shutdown_rx.clone();
                 tokio::spawn(async move {
                     log_to_file("Starting tunnel core...");
-                    match ostp_client::runner::run_client_core(cfg, metrics_for_runner, shutdown_rx_for_core, Some(config_rx)).await {
+                    let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<String>(128);
+                    let log_writer = writer_for_err.clone();
+                    let log_task = tokio::spawn(async move {
+                        while let Some(message) = log_rx.recv().await {
+                            let Ok(json) = serde_json::to_string(&HelperMsg::Log { message }) else { continue };
+                            let mut writer = log_writer.lock().await;
+                            if writer.write_all(format!("{json}\n").as_bytes()).await.is_err() { break; }
+                        }
+                    });
+                    let result = ostp_client::runner::run_client_core_with_logs(
+                        cfg, metrics_for_runner, shutdown_rx_for_core, Some(config_rx), Some(log_tx),
+                    ).await;
+                    log_task.abort();
+                    match result {
                         Ok(_) => { log_to_file("Tunnel core stopped normally"); }
                         Err(e) => {
                             log_to_file(&format!("Tunnel core error: {}", e));
