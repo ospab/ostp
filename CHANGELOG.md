@@ -9,6 +9,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 ## [Unreleased]
 
 ### Changed
+- The desktop connection screen uses a single profile picker and shows queue delay separately when it is high. Profile search stays visible, and the log toolbar separates filters from actions.
+
+### Changed
 - Desktop now uses a sidebar and separate screens for connection, profiles, rooms, servers, network checks, logs and settings. The connection log includes live core events and can be filtered, paused and copied.
 
 ### Fixed
