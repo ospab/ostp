@@ -46,14 +46,17 @@
         </div>
       </header>
 
-      <div class="home-workspace">
-        <aside class="quick-profiles"><h2>Profiles</h2><div id="quick-profiles"></div></aside>
-        <main class="stage">
+      <main class="stage connection-stage">
 
         <div class="status-block">
           <div id="status-text" class="status-label" role="status">Disconnected</div>
-          <h1 id="current-profile" class="connection-title">Connection</h1>
+          <h1 id="current-profile" class="connection-title hidden"></h1>
           <div id="uptime-text" class="status-sub"></div>
+        </div>
+        <div class="connection-profile">
+          <label for="quick-profile">Profile</label>
+          <select id="quick-profile" class="field-input compact"></select>
+          <button id="manage-profiles" class="btn secondary hidden" type="button">Add profile</button>
         </div>
         <div class="connection-actions">
           <button id="btn-connect" class="power-btn" type="button">Connect</button>
@@ -66,8 +69,7 @@
         <!-- The profile changed while connected: it applies on reconnect -->
         <div id="reconnect-notice" class="reconnect-notice hidden" role="status">
           <div class="reconnect-text">
-            <span class="reconnect-title">Profile changed</span>
-            <span class="reconnect-hint">The connection still uses the previous one.</span>
+            <span class="reconnect-title">Reconnect to apply the selected profile</span>
           </div>
           <button id="btn-reconnect" class="btn primary reconnect-btn">
             <span class="reconnect-spinner" aria-hidden="true"></span>
@@ -93,6 +95,10 @@
               <span class="live-stat-label">RTT</span>
               <span id="live-rtt" class="live-stat-value">--</span>
             </div>
+            <div class="live-stat hidden" id="stat-queue-box" title="Additional delay from queued traffic">
+              <span class="live-stat-label">Queue</span>
+              <span id="live-queue" class="live-stat-value rtt-warn">--</span>
+            </div>
             <div class="live-stat-sep" id="stat-sep-1"></div>
             <div class="live-stat" id="stat-down-box">
               <span class="live-stat-label">Down</span>
@@ -106,8 +112,7 @@
           </div>
         </div>
 
-        </main>
-      </div>
+      </main>
 
       <!-- Total traffic bar -->
       <footer class="metrics-bar">
@@ -147,12 +152,7 @@
           </svg>
         </button>
         <span class="topbar-title">Profiles</span>
-        <button id="btn-add-profile" class="icon-btn add-btn" aria-label="Add profile" title="Add profile" aria-haspopup="menu">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="12" y1="5" x2="12" y2="19"/>
-            <line x1="5" y1="12" x2="19" y2="12"/>
-          </svg>
-        </button>
+        <button id="btn-add-profile" class="btn secondary add-btn" type="button" aria-haspopup="menu">Add profile</button>
       </header>
 
       <div class="settings-body">
@@ -484,7 +484,7 @@
           <div>
           <div class="section-divider"><span>Rooms on this server</span></div>
           <div id="rooms-list" class="kv-card"></div>
-          <p id="rooms-empty" class="empty-note hidden">No room is listed. Join one by its name below.</p>
+          <p id="rooms-empty" class="empty-note hidden">No listed rooms.</p>
           </div>
 
           <div>
@@ -631,13 +631,17 @@
     <section id="logs-screen" class="screen">
       <header class="topbar"><h1 class="topbar-title">Logs</h1></header>
       <div class="log-tools">
+        <div class="log-filters">
         <input id="log-search" class="field-input compact" type="search" aria-label="Search logs" placeholder="Search logs" />
         <select id="log-level" class="field-input compact" aria-label="Filter logs">
           <option value="all">All events</option><option value="errors">Errors and warnings</option>
         </select>
+        </div>
+        <div class="log-actions">
         <button id="log-pause" type="button" class="btn secondary" aria-pressed="false">Pause</button>
-        <button id="log-copy" type="button" class="btn secondary">Copy</button>
+        <button id="log-copy" type="button" class="btn secondary">Copy visible</button>
         <button id="log-clear" type="button" class="btn secondary">Clear</button>
+        </div>
       </div>
       <div id="log-list" class="log-list" tabindex="0" aria-label="Connection log"></div>
     </section>

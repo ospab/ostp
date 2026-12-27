@@ -148,6 +148,8 @@ const errorBanner    = $('error-banner');
 const connInfo       = $('connection-info');
 const serverBadge    = $('server-badge-text');
 const liveRtt        = $('live-rtt');
+let queueDelay = 0;
+let tunnelWasConnected = false;
 // The queue delay is shown next to the RTT above this many ms.
 const QUEUE_SHOWN_ABOVE_MS = 200;
 function fmtQueue(ms) {
@@ -363,7 +365,7 @@ function onTunnelError(msg) {
 function setState(next) {
   if (appState === next) return;
   appState = next;
-  appendLog('info', { disconnected: 'Disconnected', connecting: 'Connecting', connected: 'Connected' }[next]);
+  appendLog('info', statusTextFor(next));
 
   btnConnect.className = 'power-btn';
   brandDot.className   = 'brand-dot';
@@ -373,6 +375,7 @@ function setState(next) {
   btnConnect.textContent = next === 'disconnected' ? 'Connect' : next === 'connecting' ? 'Cancel' : 'Disconnect';
 
   if (next === 'disconnected') {
+    tunnelWasConnected = false;
     sessionProfile = null;
     infoRequested = false;
     statusText.textContent = 'Disconnected';
@@ -393,13 +396,14 @@ function setState(next) {
     btnConnect.classList.add('connecting');
     brandDot.classList.add('connecting');
     statusText.classList.add('is-connecting');
-    statusText.textContent = 'Connecting…';
-    uptimeText.textContent  = 'Please wait';
+    statusText.textContent = statusTextFor(next);
+    uptimeText.textContent = '';
     connInfo.classList.add('hidden');
     clearInterval(uptimeTimer); uptimeTimer = null;
     uptimeSecs = 0;
 
   } else if (next === 'connected') {
+    tunnelWasConnected = true;
     clearError();
     btnConnect.classList.add('connected');
     brandDot.classList.add('connected');
@@ -423,10 +427,19 @@ function setState(next) {
       uptimeText.textContent = 'Connected for ' + fmtTime(uptimeSecs);
     }, 1000);
   }
+  if (next !== 'connected') {
+    queueDelay = 0;
+    renderQueueDelay();
+  }
   updateReconnectNotice();
   // The Rooms button of a subscription exists only while connected.
   if (settingsScreen.classList.contains('active')) renderSubs();
   updateRoomsNavigation();
+}
+
+function statusTextFor(state) {
+  if (state === 'connecting') return tunnelWasConnected ? 'Reconnecting…' : 'Connecting…';
+  return state === 'connected' ? 'Connected' : 'Disconnected';
 }
 
 // ── POLLING ───────────────────────────────────────────────────────────
@@ -481,13 +494,12 @@ async function pollOnce() {
       // message takes than that (the data queued ahead of it); it is shown
       // only when it matters.
       if (rtt > 0) {
-        const queue = metrics.queue_ms || 0;
-        liveRtt.textContent = rtt + ' ms' + (queue > QUEUE_SHOWN_ABOVE_MS ? ' · queue ' + fmtQueue(queue) : '');
-        liveRtt.title = queue > QUEUE_SHOWN_ABOVE_MS
-          ? 'Path round trip. Messages also wait ' + fmtQueue(queue) + ' in the queue of data ahead of them.'
-          : 'Path round trip';
+        liveRtt.textContent = rtt + ' ms';
+        liveRtt.title = 'Path round trip';
         liveRtt.className = 'live-stat-value ' + (rtt < 100 ? 'rtt-good' : rtt < 250 ? 'rtt-warn' : 'rtt-bad');
       }
+      queueDelay = metrics.queue_ms || 0;
+      renderQueueDelay();
     }
   } catch (err) {
     if (!pollTimer) return;
@@ -627,9 +639,10 @@ function updateReconnectNotice() {
     && sessionProfile !== profileSignature(activeId);
   $('reconnect-notice').classList.toggle('hidden', !changed);
   $('btn-reconnect-idle').classList.toggle('hidden', changed || appState !== 'connected');
-  const active = (appState !== 'disconnected' && sessionProfile && JSON.parse(sessionProfile))
-    || profiles.find(p => p.id === activeId);
-  $('current-profile').textContent = active?.name || active?.server || 'Connection';
+  const active = appState !== 'disconnected' && sessionProfile ? JSON.parse(sessionProfile) : null;
+  const name = $('current-profile');
+  name.textContent = active?.name || active?.server || '';
+  name.classList.toggle('hidden', !name.textContent || !changed);
 }
 
 // Stop and start again with the selected profile. One tunnel cannot hold
@@ -912,7 +925,6 @@ function connectedThrough(host) {
 // profiles added by hand are one more group. Groups fold; a search field
 // appears when the list is long.
 const GROUPS_KEY = 'ostp_groups_open_v1';
-const SEARCH_FROM = 9; // profiles and subscriptions together
 const MANUAL_GROUP = 'manual';
 let profileQuery = '';
 
@@ -943,12 +955,19 @@ function renderProfiles() {
   const subs = loadSubs();
   const manual = profiles.filter(p => !p.sub_id);
   profileEmpty.style.display = manual.length || subs.length ? 'none' : '';
-  const searchable = profiles.length + subs.length >= SEARCH_FROM;
+  const searchable = profiles.length > 0 || subs.length > 0;
   $('profile-search-row').classList.toggle('hidden', !searchable);
   if (!searchable && profileQuery) { profileQuery = ''; $('profile-search').value = ''; }
   if (!subs.length) {
     const q = profileQuery;
-    manual.filter(p => !q || profileMatches(p, q)).forEach(p => profileList.appendChild(profileCard(p)));
+    const matches = manual.filter(p => !q || profileMatches(p, q));
+    matches.forEach(p => profileList.appendChild(profileCard(p)));
+    if (q && !matches.length) {
+      const empty = document.createElement('p');
+      empty.className = 'profile-card empty-note';
+      empty.textContent = 'No matching profiles';
+      profileList.append(empty);
+    }
   }
   renderSubs();
   renderDesktopProfiles();
@@ -970,33 +989,25 @@ function renderDesktopProfiles() {
   $('profile-inspector-endpoint').textContent = active?.server || '';
   $('profile-inspector-transport').textContent = active ? transportLabel(active) : '';
   $('profile-inspector-edit').disabled = $('profile-inspector-share').disabled = !active;
-  const quick = $('quick-profiles');
-  quick.replaceChildren();
-  const visible = profiles.slice(0, 7);
-  if (active && !visible.includes(active)) visible[visible.length - 1] = active;
-  for (const profile of visible) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'quick-profile';
-    button.setAttribute('aria-pressed', String(profile.id === activeId));
-    button.textContent = profile.name || profile.server;
-    button.addEventListener('click', () => {
-      selectProfile(profile);
-      quick.querySelector('[aria-pressed="true"]')?.focus();
-    });
-    quick.append(button);
+  const picker = $('quick-profile');
+  const subs = new Map(loadSubs().map(sub => [sub.id, sub.name || 'Subscription']));
+  const groups = new Map();
+  for (const profile of profiles) {
+    const id = profile.sub_id || '';
+    if (!groups.has(id)) {
+      const group = document.createElement('optgroup');
+      group.label = id ? (subs.get(id) || 'Subscription') : 'Added by hand';
+      groups.set(id, group);
+    }
+    groups.get(id).append(new Option(profile.name || profile.server, profile.id));
   }
-  if (profiles.length > visible.length || !visible.length) {
-    const more = document.createElement('button');
-    more.type = 'button';
-    more.className = 'quick-profile';
-    more.textContent = visible.length ? 'All profiles' : 'Add a profile';
-    more.addEventListener('click', () => {
-      showScreen('settings');
-      if (!visible.length) btnAddProfile.click();
-    });
-    quick.append(more);
-  }
+  const placeholder = new Option('Choose a profile', '');
+  placeholder.disabled = true;
+  picker.replaceChildren(placeholder, ...groups.values());
+  picker.value = active?.id || '';
+  $('manage-profiles').classList.toggle('hidden', profiles.length > 0);
+  picker.classList.toggle('hidden', profiles.length === 0);
+  picker.labels[0]?.classList.toggle('hidden', profiles.length === 0);
 }
 
 function transportLabel(profile) {
@@ -1941,7 +1952,7 @@ function renderLobby(st) {
     box.appendChild(el);
   }
   setHidden('rooms-create-block', !st.userRooms);
-  $('room-new-hint').textContent = `At least ${st.minPassword} characters. Others join with it; the server stores only a hash.`;
+  $('room-new-hint').textContent = `At least ${st.minPassword} characters`;
 }
 
 async function afterRoomsAction(reply) {
@@ -1955,7 +1966,7 @@ async function joinRoom(name, needsPassword, typed = null) {
   if (roomsBusy) return;
   let password = typed ?? '';
   if (needsPassword && typed == null) {
-    password = await askRoomPassword({ title: `Join "${name}"`, text: 'This room has a password.', ok: 'Join room' });
+    password = await askRoomPassword({ title: `Join "${name}"`, text: 'Enter the room password.', ok: 'Join room' });
     if (password == null) return;
   }
   roomsBusy = true;
@@ -2602,6 +2613,13 @@ function updateClientVisibility() {
   if (sep1) sep1.style.display = (showRtt && showSpeed) ? 'block' : 'none';
   if (sep2) sep2.style.display = showSpeed ? 'block' : 'none';
   if (container) container.style.display = (showRtt || showSpeed) ? 'flex' : 'none';
+  renderQueueDelay();
+}
+
+function renderQueueDelay() {
+  const visible = inShowRtt.checked && queueDelay > QUEUE_SHOWN_ABOVE_MS;
+  $('stat-queue-box').classList.toggle('hidden', !visible);
+  if (visible) $('live-queue').textContent = fmtQueue(queueDelay);
 }
 
 const desktopLogs = [];
@@ -2654,6 +2672,14 @@ function renderLogs(force = false) {
 }
 
 function setupDesktopNavigation() {
+  $('quick-profile').addEventListener('change', event => {
+    const profile = profiles.find(item => item.id === event.target.value);
+    if (profile) selectProfile(profile);
+  });
+  $('manage-profiles').addEventListener('click', () => {
+    showScreen('settings');
+    btnAddProfile.click();
+  });
   document.querySelectorAll('.nav-button').forEach(button => {
     button.addEventListener('click', () => showScreen(button.dataset.screen));
   });
