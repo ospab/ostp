@@ -1118,7 +1118,7 @@ button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px
 .session-heading .connection-title { font-size: 1rem; color: var(--c-txt-2); }
 .session-heading .status-sub { font-variant-numeric: tabular-nums; }
 .session-heading .status-sub:empty { display: none; }
-.session-heading .connection-actions { flex-direction: row; flex-wrap: wrap; }
+
 #home-screen .power-btn.connected { background: var(--c-card); color: var(--c-txt-1); border-color: #555; }
 #home-screen .power-btn:hover { filter: brightness(.9); }
 #home-screen .power-btn.connected:hover { background: var(--c-card-hover); }
@@ -1274,7 +1274,6 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
   .modal-content { width: calc(100% - 20px); padding: 16px; }
   .profile-card .profile-transport-badge { display: none; }
   .profile-actions { gap: 2px; }
-  .session-heading .connection-actions { width: 100%; }
   #home-screen .power-btn { min-width: 120px; }
 }
 
@@ -1339,7 +1338,7 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
 .connection-controls { flex-wrap: wrap; column-gap: 16px; }
 .connection-state .brand-dot { flex-shrink: 0; border-radius: 50%; }
 .connection-controls .connection-profile { flex: 1 1 235px; min-width: 0; }
-.connection-controls .connection-actions { flex: 0 0 auto; width: auto; }
+.connection-controls .connection-actions { flex: 0 0 auto; flex-direction: row; flex-wrap: wrap; }
 .connection-panel .status-block { gap: 3px; }
 .connection-panel .power-btn { font-size: var(--type-body); }
 .connection-panel .route-summary { min-height: 36px; }
@@ -1398,6 +1397,7 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
 @media (max-width: 759px) {
   .connection-controls .connection-actions { flex: 1 1 100%; }
   .connection-controls .power-btn { min-width: 120px; }
+  .connection-stage .live-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 .room-form {

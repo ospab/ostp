@@ -53,6 +53,8 @@ fs.mkdirSync('desktop-screens', { recursive: true });
           assert.deepEqual(overflow, [], `Connection controls or chart overflow at ${width}px`);
           const action = await page.locator('#btn-connect').boundingBox();
           assert.ok(action && action.x >= 0 && action.x + action.width <= width && action.y + action.height <= height);
+          const reconnect = await page.locator('#btn-reconnect-idle').boundingBox();
+          if (reconnect) assert.ok(Math.abs(action.y - reconnect.y) < 6, 'Connection actions share a row');
         }
         await shot(screen);
       }
