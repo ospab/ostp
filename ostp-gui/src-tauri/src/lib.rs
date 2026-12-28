@@ -762,6 +762,52 @@ fn app_build_tag() -> String {
     ostp_client::updates::build_tag()
 }
 
+// RFC 6068 requires UTF-8 percent encoding for mailto header values.
+fn encode_mailto_value(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+#[cfg(test)]
+#[test]
+fn feedback_mailto_escapes_headers_and_line_breaks() {
+    assert_eq!(encode_mailto_value("R&D?#+\r\né"), "R%26D%3F%23%2B%0D%0A%C3%A9");
+}
+
+#[tauri::command]
+fn open_feedback_draft(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+
+    let recipient = option_env!("OSTP_FEEDBACK_EMAIL").unwrap_or("");
+    // The address is build configuration. Keep it separate from URI headers.
+    let recipient = encode_mailto_value(recipient).replace("%40", "@");
+    let parallelism = std::thread::available_parallelism()
+        .map(|count| count.to_string())
+        .unwrap_or_else(|_| "Unknown".into());
+    let body = format!(
+        "What worked well or could be improved?\r\n\r\n\r\n\
+         Please keep the device information below and do not forward this email to third parties.\r\n\r\n\
+         OSTP Desktop: {}\r\nOS: {}\r\nApp architecture: {}\r\nAvailable logical CPUs: {}\r\n",
+        app_build_tag(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        parallelism,
+    );
+    let subject = encode_mailto_value("OSTP Desktop feedback");
+    let body = encode_mailto_value(&body);
+    app.opener()
+        .open_url(format!("mailto:{recipient}?subject={subject}&body={body}"), None::<&str>)
+        .map_err(|error| error.to_string())
+}
+
 /// Newer stable and beta releases on GitHub, if any.
 #[tauri::command]
 async fn check_updates(
@@ -1672,7 +1718,7 @@ pub fn run() {
             }
             _ => {}
         })
-        .invoke_handler(tauri::generate_handler![release_emergency_block, start_tunnel, stop_tunnel, reload_tunnel, get_tunnel_status, get_metrics, save_config, get_wintun_install_path, set_autostart, generate_qr, decode_qr, fetch_subscription, get_server_info, request_server_info, rooms_state, rooms_request, rooms_set_nick, run_prober_matrix, run_prober_ttl, run_dpi_battery, app_build_tag, check_updates, install_update, servers::servers_list, servers::server_add, servers::server_rename, servers::server_remove, servers::server_probe, servers::server_install, servers::server_manage, servers::server_action, servers::server_open_panel])
+        .invoke_handler(tauri::generate_handler![open_feedback_draft, release_emergency_block, start_tunnel, stop_tunnel, reload_tunnel, get_tunnel_status, get_metrics, save_config, get_wintun_install_path, set_autostart, generate_qr, decode_qr, fetch_subscription, get_server_info, request_server_info, rooms_state, rooms_request, rooms_set_nick, run_prober_matrix, run_prober_ttl, run_dpi_battery, app_build_tag, check_updates, install_update, servers::servers_list, servers::server_add, servers::server_rename, servers::server_remove, servers::server_probe, servers::server_install, servers::server_manage, servers::server_action, servers::server_open_panel])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

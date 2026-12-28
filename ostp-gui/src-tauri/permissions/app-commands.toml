@@ -25,6 +25,7 @@ allow = [
   "run_prober_ttl",
   "run_dpi_battery",
   "app_build_tag",
+  "open_feedback_draft",
   "check_updates",
   "install_update",
   "servers_list",

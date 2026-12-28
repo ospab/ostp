@@ -2962,6 +2962,18 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('pr-profile').addEventListener('change', () => { lastMatrix = null; setProberBusy(false); });
 
   // GUI version shown at the bottom of More settings
+  const feedbackButton = $('btn-feedback');
+  feedbackButton.addEventListener('click', async () => {
+    feedbackButton.disabled = true;
+    try {
+      await invoke('open_feedback_draft');
+    } catch (error) {
+      showToast('Could not open your mail app: ' + String(error), 'error');
+    } finally {
+      feedbackButton.disabled = false;
+    }
+  });
+
   const appVersionEl = $('app-version');
   if (appVersionEl) {
     const setV = v => { appVersionEl.textContent = 'OSTP GUI ' + v; };

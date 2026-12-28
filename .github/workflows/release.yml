@@ -43,6 +43,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: short
+  OSTP_FEEDBACK_EMAIL: ${{ vars.OSTP_FEEDBACK_EMAIL }}
 
 jobs:
   # Computes ONE channel + release tag for this whole run, so every build

@@ -24,6 +24,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
       let count = 0;
       window.statusCode = 2;
       window.__TAURI__ = { core: { invoke: async name => {
+        if (name === 'open_feedback_draft') window.feedbackDrafts = (window.feedbackDrafts || 0) + 1;
         if (name === 'get_tunnel_status') return window.statusCode;
         if (name === 'get_metrics') return { bytes_recv: ++count*1550000, bytes_sent: count*322000, rtt_ms: 28, queue_ms: 12345 };
         if (name === 'rooms_state') return { available:true, supported:true, tun:true, user_rooms:true,
@@ -54,6 +55,9 @@ fs.mkdirSync('desktop-screens', { recursive: true });
         await shot(tab);
       }
     }
+    await page.click('[data-setting-tab=general]');
+    await page.click('#btn-feedback');
+    assert.equal(await page.evaluate(() => window.feedbackDrafts), 1);
     await page.setViewportSize({width:1040,height:700});
     await page.click('[data-screen=home]');
     await shot('traffic');
