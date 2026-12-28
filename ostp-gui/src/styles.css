@@ -43,7 +43,7 @@
   --type-body: .875rem;
   --type-label: 1rem;
   --type-heading: 1.25rem;
-  --type-status: 1.75rem;
+  --type-status: var(--type-label);
   font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   color: var(--c-txt-1);
@@ -113,7 +113,7 @@ a { text-decoration: none; }
 }
 #home-screen .power-btn.connecting { background: var(--c-card-hover); color: var(--c-txt-1); border-color: var(--c-card-border); }
 #home-screen .power-btn:active { transform: translateY(1px); }
-#home-screen .status-label.is-connected { color: var(--c-green); }
+#home-screen .status-label.is-connected { color: var(--c-txt-1); }
 .profile-workspace { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(176px, 1fr); gap: 22px; align-items: start; }
 .profile-collection { min-width: 0; }
 .profile-inspector { position: sticky; top: 0; min-width: 0; padding: 12px 0 12px 18px; border-left: 1px solid var(--c-card-border); }
@@ -1281,7 +1281,7 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
 #panel-connection .field-input.compact, #in-log-privacy { width: min(58%, 220px); min-height: 36px; }
 #room-filter { width: 100%; }
 
-@media (max-width: 700px) {
+@media (max-width: 759px) {
   .desktop-nav { gap: 2px; justify-content: space-evenly; }
   .desktop-nav .nav-button { font-size: 0; gap: 0; flex: 1 1 0; min-width: 32px; justify-content: center; padding: 8px 0; }
   .desktop-nav .nav-button svg { display: block; width: 20px; height: 20px; }
@@ -1329,12 +1329,17 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
 
 .connection-panel {
   display: grid;
-  gap: 16px;
-  padding: 20px;
-  border: 1px solid var(--c-card-border);
-  border-radius: var(--r-lg);
-  background: var(--c-surface);
+  gap: 12px;
 }
+.connection-state, .connection-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.connection-controls { flex-wrap: wrap; column-gap: 16px; }
+.connection-state .brand-dot { flex-shrink: 0; border-radius: 50%; }
+.connection-controls .connection-profile { flex: 1 1 235px; min-width: 0; }
+.connection-controls .connection-actions { flex: 0 0 auto; width: auto; }
 .connection-panel .status-block { gap: 3px; }
 .connection-panel .power-btn { font-size: var(--type-body); }
 .connection-panel .route-summary { min-height: 36px; }
@@ -1347,10 +1352,8 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
   background: #252014;
 }
 #speed-history {
-  padding: 14px 16px 10px;
-  border: 1px solid var(--c-card-border);
-  border-radius: var(--r-md);
-  background: var(--c-surface);
+  padding: 14px 0 4px;
+  border-top: 1px solid var(--c-card-border);
 }
 #speed-history figcaption { color: var(--c-txt-1); font-weight: 600; }
 .traffic-key, .traffic-plot {
@@ -1378,19 +1381,28 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
   .screen > .topbar { min-height: 68px; margin-bottom: 12px; }
   .screen:not(#home-screen) > .settings-body { margin-inline: 0; }
   .profile-inspector {
-    padding: 16px;
-    background: var(--c-surface);
-    border: 1px solid var(--c-card-border);
-    border-radius: var(--r-md);
+    padding: 8px 0 8px 20px;
+    border-left: 1px solid var(--c-card-border);
   }
   .profile-inspector h2 { margin-top: 8px; }
 }
 @media (max-width: 560px), (max-height: 620px) {
-  .connection-panel { gap: 10px; padding: 12px; }
-  #speed-history { padding-inline: 10px; }
+  .connection-panel { gap: 8px; }
 }
 @media (max-width: 460px) {
   .screen > .topbar { min-height: 48px; }
   .traffic-plot { grid-template-columns: 8ch minmax(0, 1fr); column-gap: 6px; }
   .traffic-time span:nth-child(even) { display: none; }
+}
+
+@media (max-width: 759px) {
+  .connection-controls .connection-actions { flex: 1 1 100%; }
+  .connection-controls .power-btn { min-width: 120px; }
+}
+
+.room-form {
+  padding-inline: 4px;
+  border: 0;
+  border-top: 1px solid var(--c-card-border);
+  border-radius: 0;
 }

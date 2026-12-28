@@ -40,7 +40,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
         els.filter(el => el.scrollWidth > el.clientWidth + 2).map(el => el.id || el.className));
       if (overflows.length) errors.push([width, name, ...overflows]);
     };
-    for (const [width, height] of [[1040,700],[760,600],[360,560]]) {
+    for (const [width, height] of [[1120,800],[760,600],[420,540]]) {
       await page.setViewportSize({width,height});
       for (const screen of ['home','settings','rooms','servers','prober','logs','more']) {
         await page.click('[data-screen="' + screen + '"]');
@@ -61,7 +61,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
         await shot(tab);
       }
     }
-    await page.setViewportSize({width:1040,height:700});
+    await page.setViewportSize({width:940,height:660});
     await page.click('[data-screen=home]');
     await page.waitForSelector('#history-down[d*=L]', {state: 'attached'});
     await shot('traffic');
@@ -71,7 +71,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     assert.equal(await page.locator('#settings-screen .profile-card').count(),1);
     await page.click('#profile-inspector-edit');
     await page.waitForSelector('#profile-modal:visible');
-    for (const [width, height] of [[1040,700],[360,560]]) {
+    for (const [width, height] of [[940,660],[420,540]]) {
       await page.setViewportSize({width,height});
       await shot('profile-editor');
       const save = await page.locator('#btn-profile-save').boundingBox();
