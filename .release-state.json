@@ -1,6 +1,6 @@
 {
-  "target_version": "0.5.1",
-  "branch": "master",
+  "target_version": "0.5.2",
+  "branch": "beta",
   "alpha_iteration": 0,
-  "beta_iteration": 2
+  "beta_iteration": 1
 }
