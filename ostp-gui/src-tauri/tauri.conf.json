@@ -13,8 +13,11 @@
         "title": "OSTP",
         "width": 1040,
         "height": 700,
-        "minWidth": 360,
+        "minWidth": 800,
         "minHeight": 560,
+        "maxWidth": 1120,
+        "maxHeight": 800,
+        "maximizable": false,
         "resizable": true,
         "dragDropEnabled": false
       }

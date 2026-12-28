@@ -2,6 +2,7 @@
 const { chromium } = require('playwright-core');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const windowConfig = require('../src-tauri/tauri.conf.json').app.windows[0];
 fs.mkdirSync('desktop-screens', { recursive: true });
 
 (async () => {
@@ -41,7 +42,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
         els.filter(el => el.scrollWidth > el.clientWidth + 2).map(el => el.id || el.className));
       if (overflows.length) errors.push([width, name, ...overflows]);
     };
-    for (const [width, height] of [[1040,700],[760,600],[360,560]]) {
+    for (const [width, height] of [[windowConfig.width,windowConfig.height],[windowConfig.maxWidth,windowConfig.maxHeight],[windowConfig.minWidth,windowConfig.minHeight]]) {
       await page.setViewportSize({width,height});
       for (const screen of ['home','settings','rooms','servers','prober','logs','more']) {
         await page.click('[data-screen="' + screen + '"]');
@@ -58,7 +59,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     await page.click('[data-setting-tab=general]');
     await page.click('#btn-feedback');
     assert.equal(await page.evaluate(() => window.feedbackDrafts), 1);
-    await page.setViewportSize({width:1040,height:700});
+    await page.setViewportSize({width:windowConfig.width,height:windowConfig.height});
     await page.click('[data-screen=home]');
     await shot('traffic');
     await page.keyboard.press('Control+k');
@@ -67,7 +68,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     assert.equal(await page.locator('#settings-screen .profile-card').count(),1);
     await page.click('#profile-inspector-edit');
     await page.waitForSelector('#profile-modal:visible');
-    for (const [width, height] of [[1040,700],[360,560]]) {
+    for (const [width, height] of [[windowConfig.width,windowConfig.height],[windowConfig.minWidth,windowConfig.minHeight]]) {
       await page.setViewportSize({width,height});
       await shot('profile-editor');
       const save = await page.locator('#btn-profile-save').boundingBox();
