@@ -1372,7 +1372,7 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
   --c-bg: #17191c;
   --c-surface: #202329;
 }
-[data-layout=workbench] .desktop-rail { flex-basis: 152px; }
+[data-layout=workbench] .desktop-rail { flex-basis: 176px; }
 [data-layout=workbench] #home-screen .connection-stage { max-width: none; }
 [data-layout=workbench] .connection-panel {
   grid-template-columns: minmax(0, 1fr) auto;

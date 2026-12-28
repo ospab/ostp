@@ -83,6 +83,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
       assert.ok(save && save.y + save.height <= height && save.x + save.width <= width);
     }
     await page.keyboard.press('Escape');
+    await page.fill('#profile-search', '');
     await page.click('[data-screen=home]');
     for (const layout of ['sidebar', 'workbench', 'dashboard', 'focus']) {
       await page.click('[data-screen=more]');
