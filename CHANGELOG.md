@@ -8,7 +8,7 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
-- Desktop now switches between compact and standard layouts and limits window resizing. The connection and room screens use fewer framed sections.
+- Desktop uses one layout with a persistent sidebar and bounded window resizing. The connection and room screens use fewer framed sections.
 - Refined desktop typography, navigation, connection controls, profile details and traffic chart spacing across window sizes.
 - Windows TUN keeps blocking IPv4 and IPv6 after a helper crash. Added emergency recovery in Settings and speed and time scales to the desktop traffic chart.
 
