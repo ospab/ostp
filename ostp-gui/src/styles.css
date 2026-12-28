@@ -1364,6 +1364,7 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
   line-height: 1.45;
 }
 .section-divider, .section-divider-mini { font-weight: 600; }
+#release-block { margin: 4px 14px 12px; }
 .room-form summary::marker { color: var(--c-txt-2); }
 .log-filters { gap: 8px; }
 .log-row { padding-inline: 8px; }

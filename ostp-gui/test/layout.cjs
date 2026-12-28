@@ -63,6 +63,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     }
     await page.setViewportSize({width:1040,height:700});
     await page.click('[data-screen=home]');
+    await page.waitForSelector('#history-down[d*=L]', {state: 'attached'});
     await shot('traffic');
     await page.keyboard.press('Control+k');
     await page.waitForSelector('#profile-search:focus');
