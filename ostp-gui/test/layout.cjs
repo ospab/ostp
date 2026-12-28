@@ -2,7 +2,7 @@
 const { chromium } = require('playwright-core');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { width, height, minWidth, minHeight, maxWidth, maxHeight } = require('../src-tauri/tauri.conf.json').app.windows[0];
+const { width: defaultWidth, height: defaultHeight, minWidth, minHeight, maxWidth, maxHeight } = require('../src-tauri/tauri.conf.json').app.windows[0];
 fs.mkdirSync('desktop-screens', { recursive: true });
 
 (async () => {
@@ -41,7 +41,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
         els.filter(el => el.scrollWidth > el.clientWidth + 2).map(el => el.id || el.className));
       if (overflows.length) errors.push([width, name, ...overflows]);
     };
-    for (const [width, height] of [[maxWidth,maxHeight],[width,height],[minWidth,minHeight]]) {
+    for (const [width, height] of [[maxWidth,maxHeight],[defaultWidth,defaultHeight],[minWidth,minHeight]]) {
       await page.setViewportSize({width,height});
       const direction = await page.locator('.desktop-nav').evaluate(nav => getComputedStyle(nav).flexDirection);
       assert.equal(direction, 'column');
@@ -66,7 +66,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
         await shot(tab);
       }
     }
-    await page.setViewportSize({width,height});
+    await page.setViewportSize({width: defaultWidth, height: defaultHeight});
     await page.click('[data-screen=home]');
     await page.waitForSelector('#history-down[d*=L]', {state: 'attached'});
     await shot('traffic');
@@ -76,7 +76,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     assert.equal(await page.locator('#settings-screen .profile-card').count(),1);
     await page.click('#profile-inspector-edit');
     await page.waitForSelector('#profile-modal:visible');
-    for (const [width, height] of [[width,height],[minWidth,minHeight]]) {
+    for (const [width, height] of [[defaultWidth,defaultHeight],[minWidth,minHeight]]) {
       await page.setViewportSize({width,height});
       await shot('profile-editor');
       const save = await page.locator('#btn-profile-save').boundingBox();
