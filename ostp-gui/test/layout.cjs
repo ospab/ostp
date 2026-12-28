@@ -84,6 +84,25 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     }
     await page.keyboard.press('Escape');
     await page.click('[data-screen=home]');
+    for (const layout of ['sidebar', 'toolbar', 'right', 'split']) {
+      await page.click('[data-screen=more]');
+      await page.click('[data-setting-tab=general]');
+      await page.selectOption('#desktop-layout', layout);
+      assert.equal(await page.locator('body').getAttribute('data-layout'), layout);
+      assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('ostp_desktop_layout'))), layout);
+      await page.click('#preview-layout');
+      for (const [width, height] of [[defaultWidth, defaultHeight], [minWidth, minHeight]]) {
+        await page.setViewportSize({width,height});
+        for (const screen of ['home','settings','rooms','logs','more','servers','prober']) {
+          await page.click('[data-screen="' + screen + '"]');
+          await page.waitForSelector('#' + screen + '-screen.active');
+          await shot(layout + '-' + screen);
+        }
+      }
+    }
+    await page.reload();
+    await page.waitForSelector('body[data-layout=split]');
+    await page.click('[data-screen=home]');
     await page.evaluate(() => { window.statusCode = 3; });
     await page.waitForSelector('#blocked-notice:visible');
     await shot('blocked');

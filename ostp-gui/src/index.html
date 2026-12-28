@@ -320,6 +320,19 @@
         <section data-setting-panel="general" role="tabpanel" class="hidden">
         <div class="client-settings-card">
 
+          <div class="inline-field">
+            <label class="field-label" for="desktop-layout">Window layout</label>
+            <div class="layout-options">
+              <select id="desktop-layout" class="field-input compact">
+                <option value="sidebar">Left sidebar</option>
+                <option value="toolbar">Top navigation</option>
+                <option value="right">Right sidebar</option>
+                <option value="split">Split workspace</option>
+              </select>
+              <button type="button" class="btn secondary" id="preview-layout">View connection</button>
+            </div>
+          </div>
+
           <div class="toggle-row" style="border-top:none;">
             <div class="toggle-text">
               <span class="toggle-name">Connect at start</span>

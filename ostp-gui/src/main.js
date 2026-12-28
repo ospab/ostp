@@ -2571,6 +2571,25 @@ function onUpdateProgress([done, total]) {
 }
 
 // ── CLIENT SETTINGS ───────────────────────────────────────────────────
+const DESKTOP_LAYOUT_KEY = 'ostp_desktop_layout';
+const desktopLayout = $('desktop-layout');
+
+function applyDesktopLayout(value) {
+  const valid = Array.from(desktopLayout.options).some(option => option.value === value);
+  desktopLayout.value = valid ? value : 'sidebar';
+  document.body.dataset.layout = desktopLayout.value;
+}
+
+applyDesktopLayout(readJson(DESKTOP_LAYOUT_KEY, 'sidebar'));
+desktopLayout.addEventListener('change', () => {
+  applyDesktopLayout(desktopLayout.value);
+  writeJson(DESKTOP_LAYOUT_KEY, desktopLayout.value);
+});
+$('preview-layout').addEventListener('click', () => {
+  showScreen('home');
+  document.querySelector('[data-screen="home"]').focus();
+});
+
 function loadSettingsIntoForm() {
   const s = loadClientSettings();
   inTun.checked         = !!s.tun;
