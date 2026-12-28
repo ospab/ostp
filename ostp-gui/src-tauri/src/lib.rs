@@ -786,9 +786,7 @@ fn feedback_mailto_escapes_headers_and_line_breaks() {
 fn open_feedback_draft(app: tauri::AppHandle) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
 
-    let recipient = option_env!("OSTP_FEEDBACK_EMAIL").unwrap_or("");
-    // The address is build configuration. Keep it separate from URI headers.
-    let recipient = encode_mailto_value(recipient).replace("%40", "@");
+    const RECIPIENT: &str = "feedback@ospab.org";
     let parallelism = std::thread::available_parallelism()
         .map(|count| count.to_string())
         .unwrap_or_else(|_| "Unknown".into());
@@ -804,7 +802,7 @@ fn open_feedback_draft(app: tauri::AppHandle) -> Result<(), String> {
     let subject = encode_mailto_value("OSTP Desktop feedback");
     let body = encode_mailto_value(&body);
     app.opener()
-        .open_url(format!("mailto:{recipient}?subject={subject}&body={body}"), None::<&str>)
+        .open_url(format!("mailto:{RECIPIENT}?subject={subject}&body={body}"), None::<&str>)
         .map_err(|error| error.to_string())
 }
 
