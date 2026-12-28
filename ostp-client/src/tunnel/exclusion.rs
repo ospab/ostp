@@ -126,7 +126,7 @@ impl ExclusionMatcher {
         self.processes.iter().any(|ex| {
             let ex = canonical_process_name(ex);
             // Linux reports `comm`, cut at 15 bytes: a longer exclusion matches its prefix.
-            ex == p || (p.len() >= 15 && ex.len() > p.len() && ex.starts_with(&p))
+            ex == p || (cfg!(target_os = "linux") && p.len() == 15 && ex.len() > p.len() && ex.starts_with(&p))
         })
     }
 }
@@ -195,7 +195,8 @@ mod tests {
     #[test]
     fn truncated_linux_comm_matches_long_exclusion() {
         let m = process_matcher(&["NetworkManager-dispatcher"]);
-        assert!(m.match_process("networkmanager-"));
+        assert_eq!(m.match_process("networkmanager-"), cfg!(target_os = "linux"));
+        assert!(!m.match_process("networkmanager-dispatch"));
         assert!(!m.match_process("network"));
     }
 

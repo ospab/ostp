@@ -6,7 +6,7 @@ This describes the look the app already has. It is not a redesign; new UI keeps 
 
 - Night `#080808`: window background.
 - Surface `#111111`: power button, dialogs. Cards are white at 4% over Night.
-- Text `#f0f0f0`; muted text `#8c8c8c`; placeholders and idle icons `#5c5c5c`.
+- Text `#f0f0f0`; muted text `#aaa`; placeholders and idle icons `#929292`.
 - White `#ffffff`: the one accent (primary button, selected tab, toggle thumb).
 - Green `#2ee66d`: only "connected" and success.
 - Red `#ff5f5f` for errors and destructive actions; amber `#f0b840` for warnings.
@@ -19,9 +19,11 @@ This describes the look the app already has. It is not a redesign; new UI keeps 
 
 ## Layout
 
-One narrow column, at most 460 px wide, one screen at a time: home (the power button and the
-state), settings, more settings, servers, network check. Rows with a border instead of boxes in
-boxes. Dialogs for choices and confirmations, toasts for results.
+Use a side rail on desktop and a scrollable navigation strip below 760 px.
+Keep the connection controls and throughput chart together. Pair profile lists
+with a selection pane on desktop and put the same actions within reach on narrow
+screens. Prefer labelled tabs for settings and server details. Display blocked
+traffic separately from an ongoing handshake.
 
 ## Principles
 

@@ -2,8 +2,7 @@ use anyhow::Result;
 
 pub struct OstpTunOptions {
     pub server_ip: std::net::IpAddr,
-    /// Networks (address, prefix length) that bypass the tunnel: excluded IPs, CIDRs
-    /// and resolved excluded domains. The server itself is `server_ip`.
+    /// Networks (address, prefix length) that bypass the tunnel: explicit IPs and CIDRs. The server itself is `server_ip`.
     pub bypass_nets: Vec<(std::net::IpAddr, u8)>,
     pub dns_server: Option<String>,
     pub kill_switch: bool,

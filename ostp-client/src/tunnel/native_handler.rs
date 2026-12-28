@@ -158,11 +158,8 @@ where
     // ── 10. TCP: forward to OSTP proxy (with domain-level bypass via SNI) ─────
     //
     //   For IP-based exclusions:  handled by routing table → packets never arrive here.
-    //   For domain-based exclusions: The IP is already in routing table (pre-resolved in
-    //     step 3), so most traffic won't arrive. As a belt-and-suspenders fallback,
-    //     we also sniff TLS SNI and bypass if it matches — this covers CDN cases where
-    //     the IP wasn't known at startup.
-    //
+    //   Match domain exclusions on this flow only. A system route would
+    //   bypass unrelated names on the same CDN address.
     //   For bypassed connections we bind the outgoing socket to the physical interface
     //   (IP_UNICAST_IF) so it goes out via the real NIC, not TUN. On Android the
     //   VpnService already protects the socket from re-entering the TUN.
@@ -770,7 +767,7 @@ pub async fn run_native_tunnel(
     #[allow(unused_variables)]
     let server_ip_str = server_ip.to_string();
 
-    // ── 2. Resolve excluded domains → IP addresses for bypass routing ─────────
+    // ── 2. Install only explicit address exclusions ─────────
     let mut bypass_nets: Vec<(std::net::IpAddr, u8)> = Vec::new();
 
     // Server IP always bypasses TUN
@@ -789,22 +786,6 @@ pub async fn run_native_tunnel(
             None => tracing::warn!("ignoring invalid excluded address {ip_str:?}"),
         }
     }
-
-    for domain in &config.exclusions.domains {
-        let domain = crate::tunnel::exclusion::normalize_domain(domain.trim_start_matches(['.', '*']));
-        match tokio::net::lookup_host((domain.as_str(), 443u16)).await {
-            Ok(addrs) => {
-                for addr in addrs {
-                    let ip = addr.ip();
-                    bypass_nets.push((ip, if ip.is_ipv4() { 32 } else { 128 }));
-                }
-            }
-            Err(e) => {
-                crate::logs::preresolve_failed(&domain, &e);
-            }
-        };
-    }
-
 
     // ── 3. Create TUN device via ostp-tun crate ───────────────────────────────
     let opts = ostp_tun::OstpTunOptions {

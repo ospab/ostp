@@ -266,7 +266,8 @@ pub async fn run_client_core_with_logs(
                     if let Some(tx) = &logs {
                         let _ = tx.try_send(msg);
                     }
-                    metrics.connection_state.store(1, Ordering::Relaxed);
+                    // Terminal failure with the packet filters still installed.
+                    metrics.connection_state.store(3, Ordering::Relaxed);
                     let _ = shutdown_rx_ext.wait_for(|stop| *stop).await;
                 }
                 return Err(e);

@@ -423,7 +423,7 @@ export async function renderServers() {
   let r;
   try { r = await loadServers(); } catch (e) { list.innerHTML = `<div class="empty-note">${esc(e?.message || e)}</div>`; return; }
   if (!r.servers.length) {
-    list.innerHTML = `<div class="profile-empty"><p>No servers yet.<br/>Press <strong>+</strong> at the top to install OSTP on your own VPS over SSH.</p></div>`;
+    list.innerHTML = `<div class="profile-empty"><p>No servers yet.<br/>Choose <strong>Add server</strong> to install OSTP on your own VPS over SSH.</p></div>`;
     return;
   }
   list.innerHTML = '';

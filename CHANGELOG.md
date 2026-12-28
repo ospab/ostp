@@ -8,6 +8,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Changed
+- Updated desktop navigation, profiles, room search and address copying, server management, diagnostics, logs, settings and dialogs. The connection screen shows a minute of traffic, pending settings and a separate blocked state. Windows and Linux TUN no longer bypass shared CDN addresses for domain rules. Long process names require an exact match outside Linux.
+
 ### Added
 - Windows TUN has an optional kill switch. It keeps IPv4 and IPv6 blocked outside the tunnel during reconnects. Only explicit IPv4 exclusions apply.
 

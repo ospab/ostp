@@ -243,7 +243,7 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                 let metrics = Arc::new(ostp_client::bridge::BridgeMetrics {
                     bytes_sent: portable_atomic::AtomicU64::new(0),
                     bytes_recv: portable_atomic::AtomicU64::new(0),
-                    connection_state: portable_atomic::AtomicU8::new(0),
+                    connection_state: portable_atomic::AtomicU8::new(1),
                     rtt_ms: portable_atomic::AtomicU32::new(0),
                     queue_ms: portable_atomic::AtomicU32::new(0),
                 });
@@ -302,7 +302,9 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                             }
                         }
                         
-                        let cs = metrics_tick.connection_state.load(Ordering::Relaxed);
+                        // Zero can also be the gap between attempts. Only Stop or
+                        // the runner result may end polling in the desktop app.
+                        let cs = metrics_tick.connection_state.load(Ordering::Relaxed).max(1);
                         let sent = metrics_tick.bytes_sent.load(Ordering::Relaxed);
                         let recv = metrics_tick.bytes_recv.load(Ordering::Relaxed);
 
