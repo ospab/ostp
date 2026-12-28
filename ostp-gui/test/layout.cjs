@@ -84,7 +84,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     }
     await page.keyboard.press('Escape');
     await page.click('[data-screen=home]');
-    for (const layout of ['sidebar', 'toolbar', 'right', 'split']) {
+    for (const layout of ['sidebar', 'workbench', 'dashboard', 'focus']) {
       await page.click('[data-screen=more]');
       await page.click('[data-setting-tab=general]');
       await page.selectOption('#desktop-layout', layout);
@@ -96,12 +96,17 @@ fs.mkdirSync('desktop-screens', { recursive: true });
         for (const screen of ['home','settings','rooms','logs','more','servers','prober']) {
           await page.click('[data-screen="' + screen + '"]');
           await page.waitForSelector('#' + screen + '-screen.active');
+          if (screen === 'home' && layout === 'focus') {
+            await page.locator('#focus-activity summary').click();
+            await shot(layout + '-activity');
+            await page.locator('#focus-activity summary').click();
+          }
           await shot(layout + '-' + screen);
         }
       }
     }
     await page.reload();
-    await page.waitForSelector('body[data-layout=split]');
+    await page.waitForSelector('body[data-layout=focus]');
     await page.click('[data-screen=home]');
     await page.evaluate(() => { window.statusCode = 3; });
     await page.waitForSelector('#blocked-notice:visible');
