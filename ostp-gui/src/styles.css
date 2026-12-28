@@ -1266,3 +1266,21 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
   .session-heading .connection-actions { width: 100%; }
   #home-screen .power-btn { min-width: 120px; }
 }
+
+#panel-connection .field-input.compact, #in-log-privacy { width: min(58%, 220px); min-height: 36px; }
+#room-filter { width: 100%; }
+#home-screen .connection-stage { justify-content: safe center; }
+@media (max-width: 700px) {
+  .desktop-nav { gap: 2px; justify-content: space-evenly; }
+  .desktop-nav .nav-button { font-size: 0; gap: 0; flex: 1 1 0; min-width: 32px; justify-content: center; padding: 8px 0; }
+  .desktop-nav .nav-button svg { display: block; width: 20px; height: 20px; }
+}
+@media (max-width: 560px), (max-height: 620px) {
+  #home-screen .connection-stage { gap: 9px; padding-block: 8px; }
+  #home-screen .session-heading { padding-bottom: 0; gap: 10px; }
+  #home-screen .connection-info { gap: 6px; }
+  .route-summary { padding-block: 8px; }
+  #home-screen .live-stats { order: -1; }
+  #home-screen .live-stat { padding-block: 3px; }
+  #home-screen .live-stat-value { font-size: .88rem; }
+}

@@ -571,10 +571,7 @@ async fn handle_udp_associate(
                 };
                 let payload = bytes::Bytes::copy_from_slice(&buf[header_len..len]);
 
-                let target_host = if let Some((host, _)) = split_host_port(&target) { host } else { target.clone() };
-                let target_port = match split_host_port(&target) { Some((_, p)) => p, None => 0 };
-                // Check if target should bypass the tunnel
-                if matcher.should_bypass_target(&target_host, target_port, connect_timeout).await {
+                if let Some(target) = matcher.direct_target(&target, connect_timeout).await {
                     crate::logs::udp_bypass(&target);
                     // Resolve target to find if it is IPv4 or IPv6
                     if let Ok(resolved_addrs) = tokio::net::lookup_host(&target).await {
@@ -861,9 +858,8 @@ async fn handle_proxy_client(
         }
 
         crate::logs::proxy_connect_request(stream_id, &target);
-        let target_host = if let Some((host, _)) = split_host_port(&target) { host } else { target.clone() };
-        let target_port = match split_host_port(&target) { Some((_, p)) => p, None => 0 };
-        if !tun_checked && matcher.should_bypass_target(&target_host, target_port, connect_timeout).await {
+        let bypass = if tun_checked { None } else { matcher.direct_target(&target, connect_timeout).await };
+        if let Some(target) = bypass {
             return direct_connect_socks5(
                 client,
                 stream_id,
@@ -956,9 +952,7 @@ async fn handle_proxy_client(
             v.append(&mut leftover);
             v
         };
-        let target_host = if let Some((host, _)) = split_host_port(&target) { host } else { target.clone() };
-        let target_port = match split_host_port(&target) { Some((_, p)) => p, None => 443 };
-        if matcher.should_bypass_target(&target_host, target_port, connect_timeout).await {
+        if let Some(target) = matcher.direct_target(&target, connect_timeout).await {
             return direct_connect_http(
                 client,
                 stream_id,
@@ -1125,7 +1119,6 @@ async fn handle_proxy_client(
 }
 
 
-use ostp_core::net::split_host_port;
 
 /// Closes the program's connection with a reset (RST) instead of a FIN: a
 /// zero linger time makes the close abort the connection.

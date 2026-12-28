@@ -269,6 +269,9 @@ pub async fn run_client_core_with_logs(
                     // Terminal failure with the packet filters still installed.
                     metrics.connection_state.store(3, Ordering::Relaxed);
                     let _ = shutdown_rx_ext.wait_for(|stop| *stop).await;
+                    // The reason was already logged. A user stop must not
+                    // surface as a new failure on the next helper session.
+                    return Ok(());
                 }
                 return Err(e);
             }

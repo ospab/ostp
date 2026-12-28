@@ -15,14 +15,19 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     await page.addInitScript(() => {
       const profiles = ['Helsinki', 'Amsterdam', 'Home', 'Development', 'Office', 'Travel'].map((name, i) =>
         ({ id: String(i+1), name, server: 'node-' + i + '.example:443', key: 'demo', transport: 'uot', tls: true, server_pk: 'demo' }));
+      profiles[0].sub_id = 'demo';
+      localStorage.setItem('ostp_subscriptions_v1', JSON.stringify([{id:'demo', url:'https://demo.example', name:'Demo',
+        serverInfo:{ rooms:{available:true} }, updatedAt:Date.now(), intervalHours:12}]));
       localStorage.setItem('ostp_profiles_v1', JSON.stringify(profiles));
       localStorage.setItem('ostp_active_profile', '1');
-      localStorage.setItem('ostp_client_settings', JSON.stringify({tun: true, killSwitch: true, updateCheck: false}));
+      localStorage.setItem('ostp_client_settings', JSON.stringify({tun: true, killSwitch: true, roomNick: "Player", updateCheck: false}));
       let count = 0;
       window.statusCode = 2;
       window.__TAURI__ = { core: { invoke: async name => {
         if (name === 'get_tunnel_status') return window.statusCode;
         if (name === 'get_metrics') return { bytes_recv: ++count*1550000, bytes_sent: count*322000, rtt_ms: 28, queue_ms: 12345 };
+        if (name === 'rooms_state') return { available:true, supported:true, tun:true, user_rooms:true,
+          list:['Factorio','Factory','Survival','Testing','Design'].map(name=>({name,members:3,online:2,max:16,password:true})) };
         if (name === 'servers_list') return {servers: [{id: 'demo', name: 'Lab', host: 'server.example', user:'admin', port:22}]};
         return null;
       }}};
@@ -37,9 +42,11 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     };
     for (const [width, height] of [[1040,700],[760,600],[360,560]]) {
       await page.setViewportSize({width,height});
-      for (const screen of ['home','settings','servers','prober','logs','more']) {
+      for (const screen of ['home','settings','rooms','servers','prober','logs','more']) {
         await page.click('[data-screen="' + screen + '"]');
         await page.waitForSelector('#' + screen + '-screen.active');
+        if (screen === 'rooms') await page.waitForSelector('#rooms-list .room-row');
+        if (screen === 'home') await page.waitForSelector('#speed-history:visible');
         await shot(screen);
       }
       for (const tab of ['routing','general','updates','connection']) {
@@ -47,11 +54,17 @@ fs.mkdirSync('desktop-screens', { recursive: true });
         await shot(tab);
       }
     }
+    await page.setViewportSize({width:1040,height:700});
     await page.click('[data-screen=home]');
+    await shot('traffic');
     await page.keyboard.press('Control+k');
     await page.waitForSelector('#profile-search:focus');
     await page.fill('#profile-search','home');
-    assert.equal(await page.locator('#profile-list .profile-card').count(),1);
+    assert.equal(await page.locator('#settings-screen .profile-card').count(),1);
+    await page.click('#profile-inspector-edit');
+    await page.waitForSelector('#profile-modal:visible');
+    await shot('profile-editor');
+    await page.keyboard.press('Escape');
     await page.click('[data-screen=home]');
     await page.evaluate(() => { window.statusCode = 3; });
     await page.waitForSelector('#blocked-notice:visible');

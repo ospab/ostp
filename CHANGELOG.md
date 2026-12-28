@@ -8,6 +8,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Fixed
+- Proxy IP exclusions use the exact matched DNS result for direct connections. The desktop applies display preferences at startup, keeps navigation visible in small windows and warns before interrupting protection on a manual reconnect.
+
 ### Changed
 - Updated desktop navigation, profiles, room search and address copying, server management, diagnostics, logs, settings and dialogs. The connection screen shows a minute of traffic, pending settings and a separate blocked state. Windows and Linux TUN no longer bypass shared CDN addresses for domain rules. Long process names require an exact match outside Linux.
 

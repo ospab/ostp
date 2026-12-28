@@ -655,7 +655,7 @@ function routeSummary() {
   $('route-mode').textContent = prefs.tun ? 'TUN' : 'Local proxy';
   const requested = prefs.tun && prefs.killSwitch;
   $('route-detail').textContent = appState === 'blocked' ? 'Kill switch active'
-    : requested ? 'Kill switch requested' : 'Routing settings';
+    : requested ? 'Kill switch enabled in settings' : 'Routing settings';
 }
 
 const profileSignature = id => JSON.stringify(profiles.find(p => p.id === id) || null);
@@ -684,6 +684,11 @@ function updateReconnectNotice() {
 // Disconnect and Connect; this only saves the two clicks.
 async function reconnect() {
   if (toggleBusy || appState === 'disconnected') return;
+  const running = sessionSettings || loadClientSettings();
+  if (running.tun && running.killSwitch && !await confirmBox(
+    'Reconnect without continuous protection?',
+    'Manual reconnect stops the current tunnel. Traffic can go direct until the next kill switch starts.',
+    'Reconnect')) return;
   const btn = $('btn-reconnect');
   const label = $('btn-reconnect-label');
   const idle = $('btn-reconnect-idle');
@@ -2792,6 +2797,8 @@ function setupDesktopNavigation() {
     btnAddProfile.click();
   });
   document.querySelectorAll('.nav-button').forEach(button => {
+    button.title = button.textContent.trim();
+    button.setAttribute('aria-label', button.title);
     button.addEventListener('click', () => showScreen(button.dataset.screen));
   });
   const tabs = [...document.querySelectorAll('[data-setting-tab]')];
@@ -2848,6 +2855,7 @@ function setupDesktopNavigation() {
 // ── INIT ──────────────────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', async () => {
   setupDesktopNavigation();
+  loadSettingsIntoForm();
 
   // Render profiles
   renderProfiles();
@@ -2860,6 +2868,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   try {
     const code = await invoke('get_tunnel_status');
     if (code > 0) {
+      sessionProfile = profileSignature(activeId);
       setState(stateFromCore(code));
       startPolling();
     }
