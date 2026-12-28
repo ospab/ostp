@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+## [0.5.2-beta.2] - 2026-12-29
+
 - Fixed the relay startup test so an occupied UDP port does not accidentally select a port already occupied by TCP.
 - Keep the standard desktop layout throughout the supported resize range.
 - Added a desktop feedback button that opens an email draft with basic device information and the app version.
