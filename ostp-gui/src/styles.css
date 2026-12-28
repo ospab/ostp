@@ -3,10 +3,10 @@
 
 /* ── Tokens ─────────────────────────────────────────────────────────── */
 :root {
-  --c-bg:          #080808;
-  --c-surface:     #111111;
+  --c-bg:          #141414;
+  --c-surface:     #1b1b1b;
   --c-card:        rgba(var(--c-fg-rgb), 0.04);
-  --c-card-border: rgba(var(--c-fg-rgb), 0.09);
+  --c-card-border: rgba(var(--c-fg-rgb), 0.12);
   --c-card-hover:  rgba(var(--c-fg-rgb), 0.07);
 
   --c-fg-rgb:      255, 255, 255;
@@ -24,8 +24,8 @@
 
   --c-txt-1:       #f0f0f0;
 
-  --c-txt-2:       #aaa;
-  --c-txt-3:       #929292;
+  --c-txt-2:       #b8b8b8;
+  --c-txt-3:       #9b9b9b;
 
   --r-xs:   5px;
   --r-sm:   7px;
@@ -37,10 +37,14 @@
   --t-med:  260ms cubic-bezier(0.4,0,0.2,1);
 
   /* No web fonts: a VPN app must not contact a third party at start-up, and
-     the page must render with no network. Inter and JetBrains Mono are used
-     when installed. */
+     the page must render with no network. */
   --font-mono: 'JetBrains Mono', 'Cascadia Mono', Consolas, ui-monospace, monospace;
-  font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --type-caption: .75rem;
+  --type-body: .875rem;
+  --type-label: 1rem;
+  --type-heading: 1.25rem;
+  --type-status: 1.75rem;
+  font-family: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
   color: var(--c-txt-1);
 }
@@ -77,7 +81,7 @@ a { text-decoration: none; }
 .desktop-rail {
   flex: 0 0 184px;
   min-width: 0;
-  background: #111;
+  background: #101010;
   padding: 18px 10px;
   border-right: 1px solid var(--c-card-border);
   overflow: auto;
@@ -1098,19 +1102,19 @@ textarea.field-input { resize: vertical; min-height: 38px; line-height: 1.4; pad
 /* Desktop navigation and the connection workspace */
 .nav-button { display: flex; align-items: center; gap: 12px; min-height: 40px; font-size: .9rem; }
 .nav-button svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
-.nav-button[aria-current="page"] { box-shadow: inset 2px 0 var(--c-accent); }
+.nav-button[aria-current="page"] { box-shadow: inset 2px 0 var(--c-accent); font-weight: 600; }
 button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid #ccc; outline-offset: -2px; }
 #home-screen .connection-stage {
   width: min(100%, 760px); margin-inline: auto; align-items: stretch;
-  gap: 14px; padding-block: clamp(14px, 4vh, 48px);
+  gap: 16px; padding-block: 18px; justify-content: flex-start;
 }
 .connection-stage > * { flex-shrink: 0; min-width: 0; }
 .session-heading, .route-summary, #blocked-notice, #speed-history figcaption {
   display: flex; align-items: center; justify-content: space-between; gap: 14px;
 }
-.session-heading { padding-bottom: 12px; flex-wrap: wrap; }
+.session-heading { padding-bottom: 0; flex-wrap: wrap; }
 .session-heading .status-block { text-align: left; min-width: 0; }
-.session-heading .status-label { font-size: clamp(1.6rem, 3.2vw, 2.25rem); color: var(--c-txt-1); letter-spacing: -.03em; }
+.session-heading .status-label { font-size: var(--type-status); line-height: 1.2; color: var(--c-txt-1); letter-spacing: -.02em; }
 .session-heading .connection-title { font-size: 1rem; color: var(--c-txt-2); }
 .session-heading .status-sub { font-variant-numeric: tabular-nums; }
 .session-heading .status-sub:empty { display: none; }
@@ -1121,7 +1125,7 @@ button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px
 #home-screen .connection-profile { width: 100%; justify-content: start; gap: 12px; }
 .connection-profile label, .route-summary { font-size: .88rem; }
 .connection-profile select { height: 40px; text-overflow: ellipsis; }
-.route-summary { color: var(--c-txt-1); padding: 12px 0; border-block: 1px solid var(--c-card-border); text-align: left; }
+.route-summary { color: var(--c-txt-1); padding: 10px 0 0; border-top: 1px solid var(--c-card-border); text-align: left; }
 .route-summary:hover { background: var(--c-card); }
 #route-detail { margin-left: auto; text-align: right; color: #bcbcbc; }
 #blocked-notice, #status-text.is-blocked, #routing-policy.guarded { color: var(--c-amber); }
@@ -1170,16 +1174,16 @@ button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px
 :root { color-scheme: dark; scrollbar-color: #494949 transparent; }
 .screen > .topbar { gap: 12px; }
 .topbar-title { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.screen .topbar-title, .brand-name { font-size: 1.15rem; font-weight: 600; letter-spacing: -.015em; color: var(--c-txt-1); }
-.btn, .icon-btn, .field-input { font-size: .88rem; }
-.btn.secondary { color: #ddd; border-color: #393939; background: #171717; }
-.btn.secondary:hover { background: #242424; }
+.screen .topbar-title, .brand-name { font-size: var(--type-heading); font-weight: 600; letter-spacing: -.01em; color: var(--c-txt-1); }
+.btn, .icon-btn, .field-input { font-size: var(--type-body); }
+.btn.secondary { color: var(--c-txt-1); border-color: var(--c-card-border); background: transparent; }
+.btn.secondary:hover { background: var(--c-card-hover); }
 .btn:disabled { cursor: not-allowed; }
 .field-input, .field-input.compact { min-width: 0; border-radius: var(--r-xs); font-size: .88rem; }
 .field-input::placeholder { color: #939393; }
 input.field-input:focus, textarea.field-input:focus, select.field-input:focus { border-color: #ccc; outline: none; }
 textarea.field-input { line-height: 1.55; resize: vertical; }
-.field-label, .toggle-name, .profile-name, .user-name, .room-row .room-name { font-size: .92rem; font-weight: 550; }
+.field-label, .toggle-name, .profile-name, .user-name, .room-row .room-name { font-size: var(--type-body); line-height: 1.4; font-weight: 600; }
 .toggle-row { gap: 16px; }
 .toggle-text { min-width: 0; overflow-wrap: anywhere; }
 .toggle { flex: none; }
@@ -1209,8 +1213,8 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
   background: transparent; border: 0; border-bottom: 1px solid var(--c-card-border);
   border-radius: 0; padding: 13px 10px;
 }
-.profile-list .profile-card:hover, .sub-profiles .profile-card:hover { background: #151515; }
-.profile-list .profile-card.active, .sub-profiles .profile-card.active { background: #1c1c1c; }
+.profile-list .profile-card:hover, .sub-profiles .profile-card:hover { background: var(--c-card); }
+.profile-list .profile-card.active, .sub-profiles .profile-card.active { background: #242424; box-shadow: inset 2px 0 #ccc; }
 .profile-inspector { padding-top: 8px; }
 .profile-inspector h2 { margin: 14px 0 6px; font-size: 1.32rem; line-height: 1.28; }
 #profile-inspector-endpoint { user-select: text; font: .81rem/1.5 var(--font-mono); }
@@ -1276,7 +1280,7 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
 
 #panel-connection .field-input.compact, #in-log-privacy { width: min(58%, 220px); min-height: 36px; }
 #room-filter { width: 100%; }
-#home-screen .connection-stage { justify-content: safe center; }
+
 @media (max-width: 700px) {
   .desktop-nav { gap: 2px; justify-content: space-evenly; }
   .desktop-nav .nav-button { font-size: 0; gap: 0; flex: 1 1 0; min-width: 32px; justify-content: center; padding: 8px 0; }
@@ -1308,4 +1312,84 @@ textarea.field-input { line-height: 1.55; resize: vertical; }
 }
 @media (max-width: 460px) {
   #profile-modal .modal-actions .btn { padding-inline: 9px; min-width: auto; font-size: .8rem; }
+}
+
+/* Desktop hierarchy shared by the connection, list and settings screens. */
+.desktop-content {
+  line-height: 1.45;
+  font-size: var(--type-body);
+}
+.screen > .topbar {
+  min-height: 60px;
+  padding-block: 12px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--c-card-border);
+}
+.topbar :is(.icon-btn, .back-btn) { flex-shrink: 0; }
+
+.connection-panel {
+  display: grid;
+  gap: 16px;
+  padding: 20px;
+  border: 1px solid var(--c-card-border);
+  border-radius: var(--r-lg);
+  background: var(--c-surface);
+}
+.connection-panel .status-block { gap: 3px; }
+.connection-panel .power-btn { font-size: var(--type-body); }
+.connection-panel .route-summary { min-height: 36px; }
+#route-mode { font-weight: 600; }
+#route-detail { color: var(--c-txt-2); overflow-wrap: anywhere; }
+#blocked-notice {
+  padding: 10px 14px;
+  border: 1px solid #665224;
+  border-radius: var(--r-sm);
+  background: #252014;
+}
+#speed-history {
+  padding: 14px 16px 10px;
+  border: 1px solid var(--c-card-border);
+  border-radius: var(--r-md);
+  background: var(--c-surface);
+}
+#speed-history figcaption { color: var(--c-txt-1); font-weight: 600; }
+.traffic-key, .traffic-plot {
+  color: var(--c-txt-2);
+  font-weight: 400;
+  font-size: var(--type-caption);
+}
+.live-stat-value, .status-sub, .metrics-bar { font-variant-numeric: tabular-nums; }
+.toggle-hint, .field-hint, .profile-server, .room-row .room-meta {
+  font-size: var(--type-caption);
+  line-height: 1.45;
+}
+.section-divider, .section-divider-mini { font-weight: 600; }
+.room-form summary::marker { color: var(--c-txt-2); }
+.log-filters { gap: 8px; }
+.log-row { padding-inline: 8px; }
+.log-row:nth-child(even) { background: #181818; }
+.log-row:hover { background: #222; }
+.modal-content { background: var(--c-surface); }
+
+@media (min-width: 760px) {
+  .desktop-rail { flex-basis: 176px; }
+  .desktop-brand { padding-bottom: 22px; }
+  .screen > .topbar { min-height: 68px; margin-bottom: 12px; }
+  .screen:not(#home-screen) > .settings-body { margin-inline: 0; }
+  .profile-inspector {
+    padding: 16px;
+    background: var(--c-surface);
+    border: 1px solid var(--c-card-border);
+    border-radius: var(--r-md);
+  }
+  .profile-inspector h2 { margin-top: 8px; }
+}
+@media (max-width: 560px), (max-height: 620px) {
+  .connection-panel { gap: 10px; padding: 12px; }
+  #speed-history { padding-inline: 10px; }
+}
+@media (max-width: 460px) {
+  .screen > .topbar { min-height: 48px; }
+  .traffic-plot { grid-template-columns: 8ch minmax(0, 1fr); column-gap: 6px; }
+  .traffic-time span:nth-child(even) { display: none; }
 }

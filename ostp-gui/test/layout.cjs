@@ -46,7 +46,14 @@ fs.mkdirSync('desktop-screens', { recursive: true });
         await page.click('[data-screen="' + screen + '"]');
         await page.waitForSelector('#' + screen + '-screen.active');
         if (screen === 'rooms') await page.waitForSelector('#rooms-list .room-row');
-        if (screen === 'home') await page.waitForSelector('#speed-history:visible');
+        if (screen === 'home') {
+          await page.waitForSelector('#speed-history:visible');
+          const overflow = await page.locator('.connection-panel, .traffic-plot, .traffic-time').evaluateAll(nodes =>
+            nodes.filter(node => node.scrollWidth > node.clientWidth + 2).map(node => node.className));
+          assert.deepEqual(overflow, [], `Connection controls or chart overflow at ${width}px`);
+          const action = await page.locator('#btn-connect').boundingBox();
+          assert.ok(action && action.x >= 0 && action.x + action.width <= width && action.y + action.height <= height);
+        }
         await shot(screen);
       }
       for (const tab of ['routing','general','updates','connection']) {
