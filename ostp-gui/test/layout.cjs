@@ -37,7 +37,7 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     const shot = async name => {
       const width = page.viewportSize().width;
       await page.screenshot({path: 'desktop-screens/' + width + '-' + name + '.png'});
-      const overflows = await page.locator('.screen.active, .screen.active .settings-body, .screen.active .stage').evaluateAll(els =>
+      const overflows = await page.locator('.desktop-rail, .desktop-nav, .screen.active, .screen.active .settings-body, .screen.active .stage').evaluateAll(els =>
         els.filter(el => el.scrollWidth > el.clientWidth + 2).map(el => el.id || el.className));
       if (overflows.length) errors.push([width, name, ...overflows]);
     };
