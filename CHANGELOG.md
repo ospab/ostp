@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+- Added Send feedback in Android More settings, using the same address and subject as desktop.
+
 ## [0.5.2-beta.2] - 2026-12-29
 
 - Fixed the relay startup test so an occupied UDP port does not accidentally select a port already occupied by TCP.

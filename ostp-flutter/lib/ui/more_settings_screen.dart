@@ -76,6 +76,19 @@ class _MoreSettingsScreenState extends State<MoreSettingsScreen> {
     }
   }
 
+  Future<void> _sendFeedback() async {
+    const channel = MethodChannel('com.ospab.ostp/vpn');
+    try {
+      await channel.invokeMethod<void>('openFeedbackDraft');
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      final message = error.code == 'NO_EMAIL_APP'
+          ? 'No email app found. You can write to feedback@ospab.org with the subject OSTP-FEEDBACK.'
+          : 'Could not open the feedback draft.';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
   static const _sectionStyle = TextStyle(color: Colors.white54, fontSize: 13, fontWeight: FontWeight.bold, letterSpacing: 1.0);
 
   BoxDecoration get _card => BoxDecoration(
@@ -273,6 +286,12 @@ class _MoreSettingsScreenState extends State<MoreSettingsScreen> {
             trailing: _isCheckingUpdates
                 ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white54))
                 : null,
+          ),
+          _navTile(
+            Icons.email_outlined,
+            'Send feedback',
+            'Open an email draft with the app version and basic device information',
+            _sendFeedback,
           ),
           const SizedBox(height: 40),
         ],

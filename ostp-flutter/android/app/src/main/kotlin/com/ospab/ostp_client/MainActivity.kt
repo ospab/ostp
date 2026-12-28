@@ -1,7 +1,10 @@
 package com.ospab.ostp_client
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
+import android.os.Build
 import androidx.annotation.NonNull
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -51,6 +54,27 @@ class MainActivity : FlutterActivity() {
         } catch (e: Throwable) {
             return null
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun openFeedbackDraft() {
+        val build = runCatching { net.ostp.client.OstpClientSdk.buildTag() }
+            .getOrNull()?.takeIf { it.isNotBlank() }
+            ?: packageManager.getPackageInfo(packageName, 0).versionName
+            ?: "Unknown"
+        val body = """
+            What worked well or could be improved?
+
+
+            Please keep the device information below and do not forward this email to third parties.
+
+            OSTP Android: $build
+            Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})
+            Device ABI: ${Build.SUPPORTED_ABIS.firstOrNull() ?: "Unknown"}
+            Available logical CPUs: ${Runtime.getRuntime().availableProcessors()}
+        """.trimIndent()
+        val mailto = "mailto:feedback@ospab.org?subject=OSTP-FEEDBACK&body=${Uri.encode(body)}"
+        startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse(mailto)))
     }
 
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
@@ -211,6 +235,16 @@ class MainActivity : FlutterActivity() {
                             runOnUiThread { result.error("ERROR", e.message, null) }
                         }
                     }.start()
+                }
+                "openFeedbackDraft" -> {
+                    try {
+                        openFeedbackDraft()
+                        result.success(null)
+                    } catch (_: ActivityNotFoundException) {
+                        result.error("NO_EMAIL_APP", "No email app can open the feedback draft.", null)
+                    } catch (e: Exception) {
+                        result.error("FEEDBACK_ERROR", e.message, null)
+                    }
                 }
                 "buildTag" -> {
                     try {
