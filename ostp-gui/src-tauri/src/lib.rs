@@ -799,10 +799,10 @@ fn open_feedback_draft(app: tauri::AppHandle) -> Result<(), String> {
         std::env::consts::ARCH,
         parallelism,
     );
-    let subject = encode_mailto_value("OSTP Desktop feedback");
+    const SUBJECT: &str = "OSTP-FEEDBACK";
     let body = encode_mailto_value(&body);
     app.opener()
-        .open_url(format!("mailto:{RECIPIENT}?subject={subject}&body={body}"), None::<&str>)
+        .open_url(format!("mailto:{RECIPIENT}?subject={SUBJECT}&body={body}"), None::<&str>)
         .map_err(|error| error.to_string())
 }
 
