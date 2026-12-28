@@ -102,10 +102,14 @@
           </div>
 
           <figure id="speed-history" class="hidden">
-            <figcaption>Traffic <span>Last 60 seconds</span></figcaption>
+            <figcaption>Traffic <span class="traffic-key"><span>Download</span><span>Upload</span></span></figcaption>
+            <div class="traffic-plot">
+            <div class="traffic-scale"><span id="scale-top">—</span><span id="scale-mid">—</span><span>0</span></div>
             <svg viewBox="0 0 600 90" preserveAspectRatio="none" aria-hidden="true">
               <path id="history-down"/><path id="history-up"/>
             </svg>
+            <div class="traffic-time"><span>−60 s</span><span>−45 s</span><span>−30 s</span><span>−15 s</span><span>Now</span></div>
+            </div>
           </figure>
           <!-- Live RTT + speeds -->
           <div class="live-stats" id="live-stats-container">
@@ -262,6 +266,8 @@
               <span class="toggle-track"><span class="toggle-thumb"></span></span>
             </label>
           </div>
+
+          <button type="button" class="btn secondary hidden" id="release-block">Release emergency block</button>
 
           <div class="inline-field">
             <label class="field-label" for="in-mtu">MTU</label>

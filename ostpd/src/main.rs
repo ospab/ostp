@@ -53,6 +53,7 @@ enum GuiCmd {
 #[allow(dead_code)]
 enum HelperMsg {
     Status { value: u8 },
+    Stopped { clean: bool },
     Log { message: String },
     Metrics { bytes_sent: u64, bytes_recv: u64, rtt_ms: u32, queue_ms: u32 },
     Error { message: String },
@@ -74,6 +75,10 @@ struct TunnelState {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--release-emergency-block")) {
+        return ostp_client::runner::release_emergency_block();
+    }
     ostp_client::logging::setup_panic_hook();
     // The helper is a child of the GUI, which already marked the connection in
     // the shared log — pass false so the helper only appends.
@@ -191,11 +196,18 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
         }
     };
 
+    let mut protected_runner = None;
     let mut line = String::new();
     loop {
         line.clear();
         let n = reader.read_line(&mut line).await.unwrap_or(0);
         if n == 0 {
+            if protected_runner.is_some() {
+                // A broken pipe is not an authenticated Stop. Exit without
+                // signalling a clean disconnect to the WFP policy.
+                log_to_file("GUI disappeared, keeping the emergency block");
+                std::process::exit(1);
+            }
             log_to_file("GUI disconnected, stopping tunnel");
             let mut st = state.lock().await;
             if let Some(tx) = st.shutdown_tx.take() {
@@ -220,6 +232,10 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                 if token != expected_token {
                     log_to_file("Received START command with invalid token");
                     send_msg(HelperMsg::Error { message: "Invalid authorization token".to_string() });
+                    continue;
+                }
+                if protected_runner.is_some() {
+                    send_msg(HelperMsg::Error { message: "Disconnect the protected tunnel first.".into() });
                     continue;
                 }
                 log_to_file("Received START command");
@@ -261,7 +277,8 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                 let metrics_for_runner = metrics.clone();
                 let writer_for_err = writer.clone();
                 let shutdown_rx_for_core = shutdown_rx.clone();
-                tokio::spawn(async move {
+                let protected = cfg!(windows) && cfg.mode == "tun" && cfg.kill_switch;
+                let runner = tokio::spawn(async move {
                     log_to_file("Starting tunnel core...");
                     let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<String>(128);
                     let log_writer = writer_for_err.clone();
@@ -286,6 +303,10 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                         }
                     }
                 });
+
+                if protected {
+                    protected_runner = Some(runner);
+                }
 
                 let writer_tick = writer.clone();
                 let metrics_tick = metrics.clone();
@@ -380,6 +401,16 @@ async fn run_server(expected_token: String, port: u16) -> Result<()> {
                     let _ = tx.send(true);
                 }
                 st.metrics = None;
+                drop(st);
+                let clean = if let Some(task) = protected_runner.take() {
+                    matches!(tokio::time::timeout(Duration::from_secs(10), task).await, Ok(Ok(())))
+                } else {
+                    true
+                };
+                if !clean {
+                    log_to_file("Protected shutdown incomplete. Emergency recovery may be required.");
+                }
+                send_msg(HelperMsg::Stopped { clean });
                 send_msg(HelperMsg::Status { value: 0 });
             }
             GuiCmd::Info { token } => {

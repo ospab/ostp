@@ -1,5 +1,5 @@
-//! A dynamic WFP session lives across runner retries. Only the two adapter
-//! permits belong to a particular Wintun device. No persistent firewall changes.
+//! Static blocks survive helper failure until explicit recovery or BFE shutdown.
+//! All outside access, including exclusions, belongs to the dynamic session.
 use anyhow::{bail, Result};
 use std::{net::SocketAddr, ptr::{null, null_mut}, sync::Arc};
 use windows_sys::{core::GUID, Win32::{Foundation::HANDLE, NetworkManagement::{
@@ -14,13 +14,28 @@ fn check(code: u32) -> Result<()> {
     Ok(())
 }
 
-pub struct Policy(HANDLE);
+// One fixed key per family and action. Never enumerate or clear unrelated rules.
+const BLOCK: [GUID; 2] = [
+    GUID::from_u128(0x9adebb93_727e_4dce_9ef6_30a4c02c20aa),
+    GUID::from_u128(0x6fff3502_bc39_4eb1_b5be_86caaeddd670),
+];
+const LOOPBACK: [GUID; 2] = [
+    GUID::from_u128(0x6083aa06_233b_456c_a738_5feeb3fd29f7),
+    GUID::from_u128(0x84945a23_854f_4c53_a088_5c7d80a267aa),
+];
+
+struct Engine(HANDLE);
+pub struct Policy {
+    permits: Option<Engine>,
+    stop: tokio::sync::watch::Receiver<bool>,
+}
+
 // WFP engine handles are thread-safe. Arc keeps the handle alive until the
 // last adapter permit is removed. Only setup modifies the transaction.
-unsafe impl Send for Policy {}
-unsafe impl Sync for Policy {}
+unsafe impl Send for Engine {}
+unsafe impl Sync for Engine {}
 
-impl Drop for Policy {
+impl Drop for Engine {
     fn drop(&mut self) {
         unsafe { FwpmEngineClose0(self.0); }
     }
@@ -45,20 +60,43 @@ fn protocol(n: u8) -> Condition {
     equal(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, Value { uint8: n })
 }
 
-impl Policy {
-    // All pointer-valued conditions must live through the synchronous add.
+impl Engine {
+    fn begin(dynamic: bool) -> Result<Self> {
+        let session = FWPM_SESSION0 {
+            flags: if dynamic { FWPM_SESSION_FLAG_DYNAMIC } else { 0 },
+            txnWaitTimeoutInMSec: 5000,
+            ..Default::default()
+        };
+        let mut handle = null_mut();
+        unsafe {
+            check(FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut handle))?;
+            let engine = Self(handle);
+            check(FwpmTransactionBegin0(handle, 0))?;
+            Ok(engine)
+        }
+    }
+
+    fn commit(&self) -> Result<()> {
+        unsafe { check(FwpmTransactionCommit0(self.0)) }
+    }
+
     unsafe fn add(&self, layer: GUID, conditions: &mut [Condition]) -> Result<u64> {
+        unsafe { self.insert(layer, GUID::default(), true, conditions) }
+    }
+
+    // All pointer-valued conditions must live through the synchronous add.
+    unsafe fn insert(&self, layer: GUID, key: GUID, permit: bool, conditions: &mut [Condition]) -> Result<u64> {
         let mut name: Vec<_> = "OSTP kill switch".encode_utf16().chain([0]).collect();
         let mut filter = FWPM_FILTER0::default();
         filter.displayData.name = name.as_mut_ptr();
         filter.layerKey = layer;
         filter.subLayerKey = SUBLAYER;
         // Higher weight range for exceptions, soft permits respect other firewalls.
-        let permit = !conditions.is_empty();
+        filter.filterKey = key;
         filter.weight.r#type = FWP_UINT8;
         filter.weight.Anonymous.uint8 = if permit { 15 } else { 0 };
         filter.action.r#type = if permit { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK };
-        if permit {
+        if !conditions.is_empty() {
             filter.numFilterConditions = conditions.len() as u32;
             filter.filterCondition = conditions.as_mut_ptr();
         }
@@ -67,51 +105,46 @@ impl Policy {
         Ok(id)
     }
 
-    pub fn start(server: SocketAddr, ips: &[String]) -> Result<Arc<Self>> {
-        let policy = Self::stage(server, ips)?;
-        unsafe { check(FwpmTransactionCommit0(policy.0))?; }
-        Ok(policy)
-    }
-
-    fn stage(server: SocketAddr, ips: &[String]) -> Result<Arc<Self>> {
+    fn stage_blocks(&self, scopes: [&mut [Condition]; 2]) -> Result<()> {
         let mut name: Vec<_> = "OSTP protected TUN".encode_utf16().chain([0]).collect();
-        let mut session = FWPM_SESSION0::default();
-        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
-        session.displayData.name = name.as_mut_ptr();
-        let mut handle = null_mut();
-        // Closing the engine on any error rolls back the transaction.
         unsafe {
-            check(FwpmEngineOpen0(null(), RPC_C_AUTHN_WINNT, null(), &session, &mut handle))?;
-            let policy = Arc::new(Self(handle));
-            check(FwpmTransactionBegin0(handle, 0))?;
-            let sub = FWPM_SUBLAYER0 {
-                subLayerKey: SUBLAYER, displayData: session.displayData, weight: 0x8000,
-                ..Default::default()
+            let mut sub = FWPM_SUBLAYER0 {
+                subLayerKey: SUBLAYER, weight: 0x8000, ..Default::default()
             };
-            check(FwpmSubLayerAdd0(handle, &sub, null_mut()))?;
+            sub.displayData.name = name.as_mut_ptr();
+            check(FwpmSubLayerAdd0(self.0, &sub, null_mut()))?;
             for (i, layer) in LAYERS.into_iter().enumerate() {
-                policy.add(layer, &mut [])?;
+                self.insert(layer, BLOCK[i], false, &mut *scopes[i])?;
+                // Keep local IPC available for recovery, even without ostpd.
                 let mut local = equal(FWPM_CONDITION_FLAGS, FWP_UINT32, Value { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK });
                 local.matchType = FWP_MATCH_FLAGS_ALL_SET;
-                policy.add(layer, &mut [local])?;
+                self.insert(layer, LOOPBACK[i], true, &mut [local])?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_permits(&self, server: SocketAddr, ips: &[String]) -> Result<()> {
+        unsafe {
+            for (i, layer) in LAYERS.into_iter().enumerate() {
                 let (client, router) = if i == 0 { (68, 67) } else { (546, 547) };
-                policy.add(layer, &mut [protocol(17), port(FWPM_CONDITION_IP_LOCAL_PORT, client),
+                self.add(layer, &mut [protocol(17), port(FWPM_CONDITION_IP_LOCAL_PORT, client),
                     port(FWPM_CONDITION_IP_REMOTE_PORT, router)])?;
             }
             // IPv6 router and neighbour discovery. ICMP type maps to local port.
             for ty in [133, 135, 136] {
-                policy.add(LAYERS[1], &mut [protocol(58), port(FWPM_CONDITION_IP_LOCAL_PORT, ty)])?;
+                self.add(LAYERS[1], &mut [protocol(58), port(FWPM_CONDITION_IP_LOCAL_PORT, ty)])?;
             }
             let remote = port(FWPM_CONDITION_IP_REMOTE_PORT, server.port());
             match server {
                 SocketAddr::V4(v4) => {
                     let ip = equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_UINT32, Value { uint32: u32::from(*v4.ip()) });
-                    policy.add(LAYERS[0], &mut [ip, remote])?;
+                    self.add(LAYERS[0], &mut [ip, remote])?;
                 }
                 SocketAddr::V6(v6) => {
                     let mut addr = FWP_BYTE_ARRAY16 { byteArray16: v6.ip().octets() };
                     let ip = equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_BYTE_ARRAY16_TYPE, Value { byteArray16: &mut addr });
-                    policy.add(LAYERS[1], &mut [ip, remote])?;
+                    self.add(LAYERS[1], &mut [ip, remote])?;
                 }
             }
             for text in ips {
@@ -119,12 +152,57 @@ impl Policy {
                     if bits == 0 { bail!("IPv4 /0 would disable the kill switch"); }
                     let mask = u32::MAX << (32 - bits);
                     let mut net = FWP_V4_ADDR_AND_MASK { addr: ip & mask, mask };
-                    policy.add(LAYERS[0], &mut [equal(FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    self.add(LAYERS[0], &mut [equal(FWPM_CONDITION_IP_REMOTE_ADDRESS,
                         FWP_V4_ADDR_MASK, Value { v4AddrMask: &mut net })])?;
                 }
             }
-            Ok(policy)
+            Ok(())
         }
+    }
+
+}
+
+// The last delete fails while any dynamic permit references the sublayer.
+// Closing an uncommitted transaction rolls back ALL deletes in that case.
+pub fn recover() -> Result<()> {
+    remove_blocks()?;
+    // A hard exit also skipped the ordinary WindowsRouteGuard teardown.
+    super::remove_guard_rules();
+    Ok(())
+}
+
+fn remove_blocks() -> Result<()> {
+    let engine = Engine::begin(false)?;
+    unsafe {
+        for key in BLOCK.iter().chain(LOOPBACK.iter()) {
+            check(FwpmFilterDeleteByKey0(engine.0, key))?;
+        }
+        check(FwpmSubLayerDeleteByKey0(engine.0, &SUBLAYER))?;
+    }
+    engine.commit()
+}
+
+impl Policy {
+    pub fn start(server: SocketAddr, ips: &[String], stop: tokio::sync::watch::Receiver<bool>) -> Result<Arc<Self>> {
+        let base = Engine::begin(false)?;
+        base.stage_blocks([&mut [], &mut []]).map_err(|e| anyhow::anyhow!(
+            "{e}. If a previous tunnel crashed, use Settings > Connection > Release emergency block."
+        ))?;
+        base.commit()?;
+        // Never open a gap. Failure in the second transaction leaves the block.
+        let permits = (|| -> Result<Engine> {
+            let permits = Engine::begin(true)?;
+            permits.stage_permits(server, ips)?;
+            permits.commit()?;
+            Ok(permits)
+        })().map_err(|e| anyhow::anyhow!(
+            "{e}. Traffic is blocked. Use Settings > Connection > Release emergency block."
+        ))?;
+        Ok(Arc::new(Self { permits: Some(permits), stop }))
+    }
+
+    fn engine(&self) -> &Engine {
+        self.permits.as_ref().expect("live policy")
     }
 
     pub(super) fn attach(self: &Arc<Self>, idx: u32) -> Result<Adapter> {
@@ -134,7 +212,7 @@ impl Policy {
             check(ConvertInterfaceIndexToLuid(idx, &mut luid))?;
             for layer in LAYERS {
                 let interface = equal(FWPM_CONDITION_IP_LOCAL_INTERFACE, FWP_UINT64, Value { uint64: &mut luid.Value });
-                adapter.1.push(self.add(layer, &mut [interface])?);
+                adapter.1.push(self.engine().add(layer, &mut [interface])?);
             }
         }
         Ok(adapter)
@@ -145,23 +223,64 @@ pub(super) struct Adapter(Arc<Policy>, Vec<u64>);
 impl Drop for Adapter {
     fn drop(&mut self) {
         for id in self.1.drain(..) {
-            if let Err(e) = check(unsafe { FwpmFilterDeleteById0(self.0.0, id) }) {
+            if let Err(e) = check(unsafe { FwpmFilterDeleteById0(self.0.engine().0, id) }) {
                 tracing::error!("Failed to retire Wintun permit: {e}");
             }
         }
     }
 }
 
-// Validate the actual rules with Windows without ever committing the transaction.
-// The hosted Windows runner has administrator privileges.
+impl Drop for Policy {
+    fn drop(&mut self) {
+        drop(self.permits.take());
+        if *self.stop.borrow() && !std::thread::panicking() {
+            if let Err(e) = remove_blocks() {
+                tracing::error!("Emergency block still active: {e}");
+            }
+        }
+    }
+}
+
+// Exercise the real rules but never commit a system-wide block on a CI runner.
 #[test]
 fn windows_accepts_protected_session_filters() {
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
         return;
     }
     for endpoint in ["192.0.2.1:443", "[2001:db8::1]:443"] {
-        let policy = Policy::stage(endpoint.parse().unwrap(), &["198.51.100.0/24".into()]).unwrap();
-        drop(policy.attach(1).unwrap());
-        unsafe { check(FwpmTransactionAbort0(policy.0)).unwrap(); }
+        let base = Engine::begin(false).unwrap();
+        base.stage_blocks([&mut [], &mut []]).unwrap();
+        base.stage_permits(endpoint.parse().unwrap(), &["198.51.100.0/24".into()]).unwrap();
+        unsafe { check(FwpmTransactionAbort0(base.0)).unwrap(); }
     }
+    verify_static_block_lifetime();
+}
+
+#[cfg(test)]
+fn verify_static_block_lifetime() {
+    // Limit the committed filters to documentation addresses. Use the same
+    // sublayer, keys, transactions and recovery path as the real policy.
+    let mut v6 = FWP_BYTE_ARRAY16 {
+        byteArray16: "2001:db8::1".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+    };
+    let mut scope_v4 = [equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_UINT32,
+        Value { uint32: u32::from_be_bytes([192, 0, 2, 1]) })];
+    let mut scope_v6 = [equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_BYTE_ARRAY16_TYPE,
+        Value { byteArray16: &mut v6 })];
+    let base = Engine::begin(false).unwrap();
+    base.stage_blocks([&mut scope_v4, &mut scope_v6]).unwrap();
+    base.commit().unwrap();
+    drop(base);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let permits = Engine::begin(true).unwrap();
+        unsafe { permits.add(LAYERS[0], &mut scope_v4).unwrap(); }
+        permits.commit().unwrap();
+        assert!(remove_blocks().is_err(), "recovery must refuse a live policy");
+        drop(permits);
+    }));
+    let cleanup = remove_blocks();
+    result.unwrap();
+    // Closing both sessions must leave the static objects available to delete.
+    cleanup.unwrap();
 }

@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+- Windows TUN keeps blocking IPv4 and IPv6 after a helper crash. Added emergency recovery in Settings and speed and time scales to the desktop traffic chart.
+
 ## [0.5.2-beta.1] - 2026-12-28
 
 ### Added

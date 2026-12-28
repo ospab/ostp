@@ -219,7 +219,7 @@ pub async fn run_client_core_with_logs(
         }
         pinned.ostp.server_addr = target.to_string();
         protected_exclusions(&mut pinned.exclusions);
-        let policy = ostp_tun::windows::kill::Policy::start(*target, &pinned.exclusions.ips)?;
+        let policy = ostp_tun::windows::kill::Policy::start(*target, &pinned.exclusions.ips, shutdown_rx_ext.clone())?;
         if let Some(tx) = &logs {
             let _ = tx.try_send("Kill switch active. Only explicit IPv4 exclusions bypass the tunnel.".into());
         }
@@ -642,4 +642,9 @@ mod server_name_tests {
         assert_eq!(server_name_to_pin("31.76.224.166:443"), None);
         assert_eq!(server_name_to_pin("[2001:db8::1]:443"), None);
     }
+}
+
+#[cfg(windows)]
+pub fn release_emergency_block() -> Result<()> {
+    ostp_tun::windows::kill::recover()
 }

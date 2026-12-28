@@ -1,4 +1,4 @@
-import { stateFromCore, trafficPaths, routingSnapshot } from './connection.js';
+import { stateFromCore, trafficScale, trafficPaths, routingSnapshot } from './connection.js';
 import { shouldAskDnsNotice, effectiveDns, filtersDns } from './dns_notice.js';
 import { trafficArgs, viaTunnelOn } from './app_traffic.js';
 import { classifyFetchError, cardMessage, shouldAskToSend, SEND_DIALOG } from './device_limit.js';
@@ -296,7 +296,24 @@ const inViaTunnel  = $('in-via-tunnel');
 const groupKillSwitch  = $('group-kill-switch');
 if (/Windows/i.test(navigator.userAgent)) {
   groupKillSwitch.querySelector('.toggle-hint').textContent =
-    'Block direct traffic during reconnects. Only IPv4 exclusions apply. Protection ends on disconnect or helper exit.';
+    'Block traffic during reconnects and after a helper crash. Only IPv4 exclusions apply while running. Disconnect to stop protection.';
+  const release = $('release-block');
+  release.classList.remove('hidden');
+  release.addEventListener('click', async () => {
+    if (appState !== 'disconnected') return showToast('Disconnect first.', 'error');
+    if (!await confirmBox('Release emergency block?',
+      'Use this after a crash. Apps will be able to access the internet without the VPN. Windows will ask for administrator approval.',
+      'Release block')) return;
+    release.disabled = true;
+    try {
+      await invoke('release_emergency_block');
+      showToast('Emergency block removed');
+    } catch (e) {
+      showToast(String(e), 'error');
+    } finally {
+      release.disabled = false;
+    }
+  });
 }
 
 const inTtlDesync     = $('cs-ttl-desync');
@@ -354,6 +371,9 @@ function persistConfig() {
 function onTunnelError(msg) {
   // The server closed the session because the key is past its date: the
   // subscription it came from shows "expired" until the server says otherwise.
+  if (/Windows/i.test(navigator.userAgent) && sessionSettings?.tun && sessionSettings.killSwitch) {
+    msg += ' If traffic stays blocked, open Settings → Connection → Release emergency block.';
+  }
   if (isKeyExpiredReason(msg)) { const sid = sessionSubId(); if (sid) markKeyExpired(sid); }
   setState('disconnected');
   // The server closed the session on purpose: its message is already a full
@@ -379,6 +399,7 @@ function setState(next) {
     sessionSettings = null;
     clearTimeout(hotReloadTimer);
     samples.length = 0;
+    $('scale-top').textContent = $('scale-mid').textContent = '—';
     $('history-down').removeAttribute('d');
     $('history-up').removeAttribute('d');
     infoRequested = false;
@@ -645,7 +666,10 @@ const samples = [];
 function plotTraffic(time, down, up) {
   while (samples.length && (samples[0].time < time - 60000 || samples.at(-1).time > time)) samples.shift();
   samples.push({ time, down, up });
-  const paths = trafficPaths(samples, time);
+  const scale = trafficScale(samples);
+  $('scale-top').textContent = fmtBytes(scale) + '/s';
+  $('scale-mid').textContent = fmtBytes(scale / 2) + '/s';
+  const paths = trafficPaths(samples, time, scale);
   $('history-down').setAttribute('d', paths[0]);
   $('history-up').setAttribute('d', paths[1]);
 }
@@ -719,6 +743,7 @@ async function handleToggle() {
         setState('disconnected');
         showToast('Disconnected');
       } catch (err) {
+        setState('disconnected');
         showError('Could not stop the connection: ' + (err?.message || err));
       }
       return;

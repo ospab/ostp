@@ -1134,7 +1134,14 @@ button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px
 .connection-stage .live-stat { align-items: start; padding: 6px 0; }
 .connection-stage .live-stat-value { font-size: 1rem; }
 #speed-history figcaption { font-size: .8rem; color: var(--c-txt-2); }
-#speed-history svg { width: 100%; height: clamp(58px, 12vh, 148px); margin-top: 8px; border-block: 1px solid var(--c-card-border); background: linear-gradient(transparent 49%,var(--c-card-border) 50%,transparent 51%); }
+.traffic-plot { display: grid; grid-template-columns: 9ch minmax(0, 1fr); gap: 5px 10px; margin-top: 9px; font-size: .73rem; font-variant-numeric: tabular-nums; color: var(--c-txt-2); }
+.traffic-scale, .traffic-time { display: flex; justify-content: space-between; white-space: nowrap; }
+.traffic-scale { flex-direction: column; text-align: right; }
+.traffic-time { grid-column: 2; }
+.traffic-key { display: flex; gap: 12px; font-size: .74rem; }
+.traffic-key span::before { content: ""; display: inline-block; vertical-align: middle; margin-right: 5px; width: 14px; border-top: 2px solid #eee; }
+.traffic-key span + span::before { border-top: 2px dashed #aaa; }
+#speed-history svg { width: 100%; height: clamp(58px, 10vh, 148px); align-self: center; border-block: 1px solid var(--c-card-border); background: linear-gradient(transparent 49%,var(--c-card-border) 50%,transparent 51%); }
 #speed-history path { stroke: #eee; stroke-width: 1.8; fill: none; vector-effect: non-scaling-stroke; }
 #speed-history #history-up { stroke: #aaa; stroke-dasharray: 4 3; }
 :is(#stat-up-box, #stat-down-box) .live-stat-label::before { content: ''; display: inline-block; width: 16px; margin-right: 6px; border-top: 2px solid #eee; vertical-align: middle; }

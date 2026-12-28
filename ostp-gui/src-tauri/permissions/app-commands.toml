@@ -4,6 +4,7 @@ description = "Enables access to core OSTP commands"
 
 [permission.commands]
 allow = [
+  "release_emergency_block",
   "start_tunnel",
   "stop_tunnel",
   "get_tunnel_status",

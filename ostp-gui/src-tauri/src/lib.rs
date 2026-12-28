@@ -31,6 +31,7 @@ struct UIMetrics {
 #[serde(tag = "type", rename_all = "lowercase")]
 enum HelperMsg {
     Status { value: u8 },
+    Stopped { clean: bool },
     Log { message: String },
     // `queue_ms` is missing from an older helper's messages.
     Metrics { bytes_sent: u64, bytes_recv: u64, rtt_ms: u32, #[serde(default)] queue_ms: u32 },
@@ -426,7 +427,7 @@ async fn send_to_helper(tx: &tokio::sync::mpsc::Sender<String>, line: String) ->
 }
 
 /// Stops a tunnel that has already been taken out of the state.
-async fn stop_taken(tunnel: Option<TunnelHandle>) {
+async fn stop_taken(tunnel: Option<TunnelHandle>) -> Result<(), String> {
     match tunnel {
         None => {}
         Some(TunnelHandle::InProcess(mut s)) => {
@@ -443,15 +444,68 @@ async fn stop_taken(tunnel: Option<TunnelHandle>) {
                 "cmd": "stop",
                 "token": h.token
             }).to_string();
-            let _ = send_to_helper(&h.cmd_tx, format!("{}\n", stop_cmd)).await;
+            let (done, result) = tokio::sync::oneshot::channel();
+            {
+                let mut pipe = h.pipe_state.lock().await;
+                if pipe.closed {
+                    return Ok(());
+                }
+                pipe.stop_waiter = Some(done);
+            }
+            send_to_helper(&h.cmd_tx, format!("{}\n", stop_cmd)).await?;
+            match tokio::time::timeout(std::time::Duration::from_secs(11), result).await {
+                Ok(Ok(true)) => {}
+                _ => return Err("The helper did not finish disconnecting. If traffic stays blocked, use Release emergency block in Settings.".into()),
+            }
         }
     }
+    Ok(())
+}
+
+#[tauri::command]
+async fn release_emergency_block() -> Result<(), String> {
+    #[cfg(not(windows))]
+    return Err("Emergency recovery is available on Windows only.".into());
+
+    #[cfg(windows)]
+    tokio::task::spawn_blocking(|| -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, WAIT_OBJECT_0},
+            System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+            UI::Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC},
+        };
+        // Fixed sibling and argument only. Always request interactive elevation.
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("ostpd.exe");
+        let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            lpVerb: windows_sys::w!("runas"),
+            lpFile: path.as_ptr(),
+            lpParameters: windows_sys::w!("--release-emergency-block"),
+            ..Default::default()
+        };
+        unsafe {
+            if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            let mut code = 1;
+            let ok = WaitForSingleObject(info.hProcess, 30000) == WAIT_OBJECT_0
+                && GetExitCodeProcess(info.hProcess, &mut code) != 0 && code == 0;
+            CloseHandle(info.hProcess);
+            if !ok {
+                return Err("Could not release the block. Check for an active tunnel or a missing block.".into());
+            }
+        }
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn stop_tunnel(state: tauri::State<'_, AppState>) -> Result<bool, String> {
     let mut guard = state.0.lock().await;
-    stop_taken(guard.tunnel.take()).await;
+    stop_taken(guard.tunnel.take()).await?;
     Ok(true)
 }
 
@@ -462,7 +516,7 @@ async fn stop_tunnel(state: tauri::State<'_, AppState>) -> Result<bool, String> 
 async fn shutdown_tunnel(state: &AppState) {
     let Ok(mut guard) = tokio::time::timeout(std::time::Duration::from_secs(3), state.0.lock()).await else { return };
     let helper = matches!(guard.tunnel, Some(TunnelHandle::Helper(_)));
-    stop_taken(guard.tunnel.take()).await;
+    let _ = stop_taken(guard.tunnel.take()).await;
     if helper {
         // The stop line is written by the helper's own task; let it go out.
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -902,9 +956,9 @@ async fn start_tunnel(state: tauri::State<'_, AppState>, app: tauri::AppHandle) 
     // This implements the plan's "server change = full stop+start, not hot-reload".
     match guard.tunnel.take() {
         None => {}
-        old @ Some(TunnelHandle::InProcess(_)) => stop_taken(old).await,
+        old @ Some(TunnelHandle::InProcess(_)) => stop_taken(old).await?,
         old @ Some(TunnelHandle::Helper(_)) => {
-            stop_taken(old).await;
+            stop_taken(old).await?;
             // Let the elevated helper stop the tunnel and release the ostp_tun
             // adapter before a new helper tries to create it (avoids name clashes).
             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
@@ -1060,7 +1114,7 @@ async fn start_tun_via_helper(
     }).to_string();
 
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel::<String>(16);
-    let pipe_state = Arc::new(Mutex::new(HelperPipeState { connection_state: 1, bytes_sent: 0, bytes_recv: 0, rtt_ms: 0, queue_ms: 0, error_msg: None, server_info: None, rooms: None, room_waiters: Default::default() }));
+    let pipe_state = Arc::new(Mutex::new(HelperPipeState { connection_state: 1, closed: false, stop_waiter: None, bytes_sent: 0, bytes_recv: 0, rtt_ms: 0, queue_ms: 0, error_msg: None, server_info: None, rooms: None, room_waiters: Default::default() }));
     let state_for_task = pipe_state.clone();
 
     tokio::spawn(async move {
@@ -1080,6 +1134,11 @@ async fn start_tun_via_helper(
                         let mut s = state_for_task.lock().await;
                         match msg {
                             HelperMsg::Status { value } => s.connection_state = value,
+                            HelperMsg::Stopped { clean } => {
+                                if let Some(done) = s.stop_waiter.take() {
+                                    let _ = done.send(clean);
+                                }
+                            }
                             HelperMsg::Metrics { bytes_sent, bytes_recv, rtt_ms, queue_ms } => { s.bytes_sent = bytes_sent; s.bytes_recv = bytes_recv; s.rtt_ms = rtt_ms; s.queue_ms = queue_ms; }
                             HelperMsg::ServerInfo { json } => s.server_info = Some(json),
                             HelperMsg::Rooms { json } => s.rooms = Some(json),
@@ -1111,6 +1170,8 @@ async fn start_tun_via_helper(
             s.error_msg = Some("The ostpd daemon stopped without a message. The file ostp.log next to the app may have details.".into());
         }
         s.connection_state = 0;
+        s.closed = true;
+        s.stop_waiter.take();
     });
 
     guard.tunnel = Some(TunnelHandle::Helper(HelperState { pipe_state, cmd_tx, token: auth_token, port }));
@@ -1119,6 +1180,8 @@ async fn start_tun_via_helper(
 
 struct HelperPipeState {
     connection_state: u8,
+    closed: bool,
+    stop_waiter: Option<tokio::sync::oneshot::Sender<bool>>,
     bytes_sent: u64,
     bytes_recv: u64,
     rtt_ms: u32,
@@ -1609,7 +1672,7 @@ pub fn run() {
             }
             _ => {}
         })
-        .invoke_handler(tauri::generate_handler![start_tunnel, stop_tunnel, reload_tunnel, get_tunnel_status, get_metrics, save_config, get_wintun_install_path, set_autostart, generate_qr, decode_qr, fetch_subscription, get_server_info, request_server_info, rooms_state, rooms_request, rooms_set_nick, run_prober_matrix, run_prober_ttl, run_dpi_battery, app_build_tag, check_updates, install_update, servers::servers_list, servers::server_add, servers::server_rename, servers::server_remove, servers::server_probe, servers::server_install, servers::server_manage, servers::server_action, servers::server_open_panel])
+        .invoke_handler(tauri::generate_handler![release_emergency_block, start_tunnel, stop_tunnel, reload_tunnel, get_tunnel_status, get_metrics, save_config, get_wintun_install_path, set_autostart, generate_qr, decode_qr, fetch_subscription, get_server_info, request_server_info, rooms_state, rooms_request, rooms_set_nick, run_prober_matrix, run_prober_ttl, run_dpi_battery, app_build_tag, check_updates, install_update, servers::servers_list, servers::server_add, servers::server_rename, servers::server_remove, servers::server_probe, servers::server_install, servers::server_manage, servers::server_action, servers::server_open_panel])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
