@@ -19,7 +19,7 @@ void main() {
 
     await tester.pumpWidget(MaterialApp(home: MoreSettingsScreen(prefs: prefs)));
     final button = find.text('Send feedback');
-    await tester.scrollUntilVisible(button, 250);
+    await tester.scrollUntilVisible(button, 250, scrollable: find.byType(Scrollable).first);
     await tester.tap(button);
     await tester.pumpAndSettle();
 
