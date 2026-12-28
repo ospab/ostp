@@ -113,8 +113,8 @@ impl Engine {
             };
             sub.displayData.name = name.as_mut_ptr();
             check(FwpmSubLayerAdd0(self.0, &sub, null_mut()))?;
-            for (i, layer) in LAYERS.into_iter().enumerate() {
-                self.insert(layer, BLOCK[i], false, &mut *scopes[i])?;
+            for (i, (layer, scope)) in LAYERS.into_iter().zip(scopes).enumerate() {
+                self.insert(layer, BLOCK[i], false, scope)?;
                 // Keep local IPC available for recovery, even without ostpd.
                 let mut local = equal(FWPM_CONDITION_FLAGS, FWP_UINT32, Value { uint32: FWP_CONDITION_FLAG_IS_LOOPBACK });
                 local.matchType = FWP_MATCH_FLAGS_ALL_SET;
