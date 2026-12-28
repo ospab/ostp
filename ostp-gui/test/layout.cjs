@@ -63,7 +63,12 @@ fs.mkdirSync('desktop-screens', { recursive: true });
     assert.equal(await page.locator('#settings-screen .profile-card').count(),1);
     await page.click('#profile-inspector-edit');
     await page.waitForSelector('#profile-modal:visible');
-    await shot('profile-editor');
+    for (const [width, height] of [[1040,700],[360,560]]) {
+      await page.setViewportSize({width,height});
+      await shot('profile-editor');
+      const save = await page.locator('#btn-profile-save').boundingBox();
+      assert.ok(save && save.y + save.height <= height && save.x + save.width <= width);
+    }
     await page.keyboard.press('Escape');
     await page.click('[data-screen=home]');
     await page.evaluate(() => { window.statusCode = 3; });

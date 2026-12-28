@@ -707,6 +707,8 @@
       <div class="modal-content">
         <h3 class="modal-title" id="profile-modal-title">New profile</h3>
 
+        <div class="profile-fields">
+        <div class="profile-basics">
         <div class="field-group">
           <label class="field-label" for="pm-name">Name</label>
           <input id="pm-name" class="field-input" type="text" placeholder="My Server" />
@@ -742,11 +744,12 @@
             <option value="mine">My settings</option>
           </select>
         </div>
-        <div id="pm-tls-group" style="display:none;">
+        </div>
+        <div id="pm-tls-group" class="hidden">
           <div class="toggle-row">
             <div class="toggle-text">
               <span class="toggle-name">TLS (HTTPS)</span>
-              <span class="toggle-hint">Real TLS to the server's domain certificate</span>
+              <span class="toggle-hint">Encrypt the connection to the server</span>
             </div>
             <label class="toggle">
               <input type="checkbox" id="pm-tls" />
@@ -757,7 +760,7 @@
             <div class="field-group">
               <label class="field-label" for="pm-sni">Server name (SNI)</label>
               <input id="pm-sni" class="field-input mono" type="text" placeholder="the host from Server" spellcheck="false" />
-              <p class="field-hint">Sent in the TLS handshake and checked against the certificate. Leave empty to use the host from Server; set it only for another name on the same certificate.</p>
+              <p class="field-hint">Leave blank to verify the certificate against the server hostname.</p>
             </div>
             <div class="field-group">
               <label class="field-label" for="pm-ws-path">Upgrade path</label>
@@ -766,7 +769,7 @@
             <div class="toggle-row is-danger">
               <div class="toggle-text">
                 <span class="toggle-name">Don't verify the certificate</span>
-                <span class="toggle-hint">Insecure: anyone on the path can impersonate the server. For testing only.</span>
+                <span class="toggle-hint">Only for testing. Without verification, someone could impersonate the server.</span>
               </div>
               <label class="toggle">
                 <input type="checkbox" id="pm-tls-insecure" />
@@ -776,9 +779,10 @@
           </div>
         </div>
 
+        </div>
         <div class="modal-actions">
-          <button id="btn-profile-cancel" class="btn secondary" data-dismiss>Cancel</button>
           <button id="btn-profile-delete" class="btn danger" style="display:none;">Delete profile</button>
+          <button id="btn-profile-cancel" class="btn secondary" data-dismiss>Cancel</button>
           <button id="btn-profile-save" class="btn primary">Save</button>
         </div>
       </div>

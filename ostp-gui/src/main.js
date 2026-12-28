@@ -200,7 +200,7 @@ pmServer.addEventListener('input', updateSniHint);
 
 // TLS only exists on UoT; its details only while it is on.
 function updateTlsVisibility() {
-  pmTlsGroup.style.display = pmTransport.value === 'uot' ? '' : 'none';
+  pmTlsGroup.classList.toggle('hidden', pmTransport.value !== 'uot');
   pmTlsFields.style.display = pmTls.checked ? '' : 'none';
 }
 pmTransport.addEventListener('change', updateTlsVisibility);
@@ -1144,6 +1144,7 @@ function openProfileEditor(id) {
   }
   pmKey.type = 'password';
   profileModal.classList.remove('hidden');
+  profileModal.querySelector('.profile-fields').scrollTop = 0;
 }
 
 function saveProfileFromEditor() {
