@@ -296,8 +296,18 @@ mod tests {
 
     #[tokio::test]
     async fn relay_fails_to_start_when_udp_port_is_taken() {
-        let occupied = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // A UDP-assigned port can already be in use by TCP. Pick the port
+        // through TCP first and hold it while reserving the matching UDP port.
+        let (tcp_reservation, occupied) = (0..32)
+            .find_map(|_| {
+                let tcp = std::net::TcpListener::bind("127.0.0.1:0")
+                    .expect("reserve a local TCP port");
+                let addr = tcp.local_addr().unwrap();
+                std::net::UdpSocket::bind(addr).ok().map(|udp| (tcp, udp))
+            })
+            .expect("reserve a port on both TCP and UDP");
         let addr = occupied.local_addr().unwrap();
+        drop(tcp_reservation);
         let result = tokio::time::timeout(Duration::from_secs(3), run_relay_node(RelayConfig {
             listen_addrs: vec![addr.to_string()],
             upstream_tcp: addr.to_string(),
