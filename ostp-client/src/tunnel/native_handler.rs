@@ -746,6 +746,7 @@ pub async fn run_native_tunnel(
     config: crate::config::ClientConfig,
     shutdown: watch::Receiver<bool>,
     exclusions_rx: watch::Receiver<crate::config::ExclusionConfig>,
+    #[cfg(windows)] policy: Option<std::sync::Arc<ostp_tun::windows::kill::Policy>>,
 ) -> Result<()> {
     use std::net::ToSocketAddrs;
 
@@ -811,6 +812,8 @@ pub async fn run_native_tunnel(
         bypass_nets,
         dns_server: config.dns_server.clone(),
         kill_switch: config.kill_switch,
+        #[cfg(windows)]
+        policy,
         mtu: config.ostp.mtu.tun_mtu() as u16,
         wintun_path: None,
     };

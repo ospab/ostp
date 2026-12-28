@@ -97,7 +97,7 @@ Fields that are not in a client file (runtime only, used by apps embedding the c
 |---|---|---|---|
 | `enable` | boolean | required inside `tun` | `true` = TUN. |
 | `dns` | string or `null` | `null` = `"1.1.1.1"` (written by `ostp setup`) | DNS server set on the TUN interface; queries to it go through the tunnel. Server-side filtering is `dns.` on the server. `null` = system choice. |
-| `kill_switch` | boolean or `null` | `null` (= `false`) | When the tunnel drops, traffic cannot leave outside it. Linux and macOS: blackhole routes. Only on Linux and macOS; on Windows `kill_switch` has no effect. `null`/`false` off. |
+| `kill_switch` | boolean or `null` | `null` (= `false`) | Windows uses temporary Windows Filtering Platform rules across retries. Linux and macOS use routes. Windows TUN has an optional kill switch. It keeps IPv4 and IPv6 blocked outside the tunnel during reconnects. Only explicit IPv4 exclusions apply. |
 
 TUN also captures IPv6, not when the server itself is reached over IPv6; exclusions still apply. On Windows DNS and IPv6 leaks outside the tunnel are blocked with firewall rules regardless. Not in the config: TUN address, MTU (`mtu`, default 1140; IPv6 never below 1280), IPv6 address `fd00:1:fd00:1:fd00:1:fd00:1`.
 

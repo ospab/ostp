@@ -2425,6 +2425,7 @@ dependencies = [
  "tracing",
  "tun",
  "winapi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

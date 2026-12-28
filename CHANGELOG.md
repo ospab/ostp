@@ -8,6 +8,9 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+### Added
+- Windows TUN has an optional kill switch. It keeps IPv4 and IPv6 blocked outside the tunnel during reconnects. Only explicit IPv4 exclusions apply.
+
 ### Changed
 - The desktop connection screen uses a single profile picker and shows queue delay separately when it is high. Profile search stays visible, and the log toolbar separates filters from actions.
 

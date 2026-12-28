@@ -7,6 +7,8 @@ pub struct OstpTunOptions {
     pub bypass_nets: Vec<(std::net::IpAddr, u8)>,
     pub dns_server: Option<String>,
     pub kill_switch: bool,
+    #[cfg(windows)]
+    pub policy: Option<std::sync::Arc<windows::kill::Policy>>,
     pub mtu: u16,
     pub wintun_path: Option<String>,
 }

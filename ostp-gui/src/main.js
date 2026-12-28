@@ -133,11 +133,6 @@ let pendingLinkExtras = null; // tun/dns/owndns/dnsall of a link opened in the e
 // ── DOM ───────────────────────────────────────────────────────────────
 const $ = id => document.getElementById(id);
 
-// The kill switch drops the default route, which works on Linux and macOS. On
-// Windows the route it added never won against the real default route, so the
-// option is not offered there (a firewall-based one is planned for 0.5.0).
-const KILL_SWITCH_AVAILABLE = !/Windows/i.test(navigator.userAgent);
-
 const homeScreen     = $('home-screen');
 const settingsScreen = $('settings-screen');
 const brandDot       = $('brand-dot');
@@ -298,6 +293,10 @@ const inShowSpeed   = $('in-show-speed');
 const inSendHwid    = $('in-send-hwid');
 const inViaTunnel  = $('in-via-tunnel');
 const groupKillSwitch  = $('group-kill-switch');
+if (/Windows/i.test(navigator.userAgent)) {
+  groupKillSwitch.querySelector('.toggle-hint').textContent =
+    'Block direct traffic during reconnects. Only IPv4 exclusions apply. Protection ends on disconnect or helper exit.';
+}
 
 const inTtlDesync     = $('cs-ttl-desync');
 
@@ -562,7 +561,7 @@ function buildConfig() {
       ipv4_address: '10.1.0.2/24',
       stack: 'ostp',
       dns: effectiveDns(active, s.dns),
-      kill_switch: !!s.killSwitch && KILL_SWITCH_AVAILABLE,
+      kill_switch: !!s.killSwitch,
     },
     exclude: {
       domains: listOf(s.exDomains),
@@ -2477,7 +2476,7 @@ function onUpdateProgress([done, total]) {
 function loadSettingsIntoForm() {
   const s = loadClientSettings();
   inTun.checked         = !!s.tun;
-  inKillSwitch.checked  = !!s.killSwitch && KILL_SWITCH_AVAILABLE;
+  inKillSwitch.checked  = !!s.killSwitch;
   inMtu.value           = s.mtu || '';
   inDns.value           = s.dns || '';
   inSocks.value         = s.socks || '';
@@ -2529,7 +2528,7 @@ function socksProblem(v) {
 function collectAndSaveSettings() {
   const s = {
     tun:          inTun.checked,
-    killSwitch:   inKillSwitch.checked && KILL_SWITCH_AVAILABLE,
+    killSwitch:   inKillSwitch.checked,
     mtu:          inMtu.value.trim(),
     dns:          inDns.value.trim(),
     socks:        inSocks.value.trim(),
@@ -2595,7 +2594,7 @@ function collectAndSaveSettings() {
 }
 
 function updateClientVisibility() {
-  groupKillSwitch.style.display  = inTun.checked && KILL_SWITCH_AVAILABLE ? 'flex' : 'none';
+  groupKillSwitch.style.display  = inTun.checked ? 'flex' : 'none';
 
   const showRtt = inShowRtt.checked;
   const showSpeed = inShowSpeed.checked;

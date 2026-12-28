@@ -3,6 +3,9 @@ use anyhow::{anyhow, Result};
 use std::process::Command;
 use std::os::windows::process::CommandExt;
 
+#[path = "windows_kill.rs"]
+pub mod kill;
+
 pub mod windows_route {
     include!("windows_route.rs");
 }
@@ -134,6 +137,7 @@ pub(crate) fn refresh_bypass_routes() -> bool {
 }
 
 struct WindowsRouteGuard {
+    adapter: Option<kill::Adapter>,
     /// The TUN interface index when IPv6 routes were added through it.
     ipv6_if: Option<u32>,
 }
@@ -241,7 +245,7 @@ pub async fn create(opts: OstpTunOptions) -> Result<OstpTunInterface> {
 
     // From here on every error return drops the guard, which removes the routes
     // and rules added so far.
-    let mut guard = WindowsRouteGuard { ipv6_if: None };
+    let mut guard = WindowsRouteGuard { ipv6_if: None, adapter: None };
 
     let mut tun_cfg = tun::Configuration::default();
     tun_cfg
@@ -310,6 +314,11 @@ pub async fn create(opts: OstpTunOptions) -> Result<OstpTunInterface> {
     let Some(idx) = tun_index else {
         return Err(anyhow!("cannot find the ostp_tun interface index: traffic would not be captured"));
     };
+    if opts.kill_switch {
+        let policy = opts.policy.as_ref().ok_or_else(|| anyhow!("Missing Windows kill switch policy"))?;
+        guard.adapter = Some(policy.attach(idx)?);
+        tracing::info!("Kill switch active for IPv4 and IPv6");
+    }
     TUN_IF.store(idx, std::sync::atomic::Ordering::Relaxed);
     windows_route::sys::add_ipv4_route(
         std::net::Ipv4Addr::new(0, 0, 0, 0),
@@ -432,13 +441,6 @@ pub async fn create(opts: OstpTunOptions) -> Result<OstpTunInterface> {
         );
     } else {
         tracing::error!("Only {blocked} of {total} firewall rules against DNS/IPv6 leaks were added: queries may leave outside the tunnel.");
-    }
-
-    if opts.kill_switch {
-        // A blackhole route cannot do this job here: its metric adds to the
-        // loopback interface's 75 and never beats the real default route, so
-        // traffic would still leave outside the tunnel when it drops.
-        tracing::warn!("kill switch is not available on Windows and is ignored");
     }
 
     Ok(OstpTunInterface {
