@@ -213,6 +213,25 @@ jobs:
             target/release/wintun.dll
           retention-days: 14
 
+  desktop-layout:
+    name: Desktop layout
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm install --prefix "$RUNNER_TEMP/ui" --no-save --ignore-scripts playwright-core@1.51.1
+      - name: Check desktop screens with synthetic profiles
+        run: |
+          python3 -m http.server 8071 --bind 127.0.0.1 --directory ostp-gui/src &
+          trap 'kill "$!"' EXIT
+          NODE_PATH="$RUNNER_TEMP/ui/node_modules" node ostp-gui/test/layout.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-screens
+          path: desktop-screens/*.png
+          retention-days: 7
+
   apps:
     name: Apps (checks and tests)
     runs-on: ubuntu-24.04

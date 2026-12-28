@@ -92,10 +92,6 @@ pub(crate) fn bypass_connect_failed(remote: impl Display) {
     tracing::debug!(target: TUNNEL, "Direct bypass connect failed{}", detail(remote));
 }
 
-pub(crate) fn preresolve_failed(domain: &str, e: &dyn Display) {
-    tracing::warn!(target: TUNNEL, "Failed to pre-resolve an excluded domain{}: {}", detail(domain), fmt_error(&e.to_string()));
-}
-
 pub(crate) fn udp_nat_bypass_ip(src: impl Display, dst: impl Display) {
     tracing::info!(target: TUNNEL, "TUN UDP BYPASS (IP match){}", detail(format_args!("{src} → {dst}")));
 }
@@ -181,7 +177,6 @@ pub(crate) mod tests {
             tun_bypass_sni(SNI, REMOTE);
             tun_bypass_ip(REMOTE);
             bypass_connect_failed(REMOTE);
-            preresolve_failed(SNI, &io_err);
             udp_nat_bypass_ip("10.1.0.2:50000", REMOTE);
             udp_nat_bypass_process("browser.exe", "10.1.0.2:50000", REMOTE);
             udp_session_ended("UDP BYPASS", "10.1.0.2:50000", &format!("Some(connect to {REMOTE} failed)"));

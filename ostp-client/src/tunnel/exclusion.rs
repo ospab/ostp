@@ -47,27 +47,28 @@ impl ExclusionMatcher {
         }
     }
 
-    pub async fn should_bypass_target(&self, host: &str, port: u16, timeout_value: Duration) -> bool {
+    /// Return the exact target permitted to go direct. DNS answers may
+    /// contain both included and excluded addresses or change between calls.
+    pub async fn direct_target(&self, target: &str, limit: Duration) -> Option<String> {
         if self.bypass_all {
-            return true;
+            return Some(target.to_owned());
         }
-        if self.match_domain(host) {
-            return true;
-        }
-
-        if self.cidrs.is_empty() {
-            return false;
-        }
-
+        let (host, port) = ostp_core::net::split_host_port(target)?;
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-            return self.match_ip(&ip);
+            return self.match_ip(&ip).then(|| std::net::SocketAddr::new(ip, port).to_string());
         }
+        if self.match_domain(&host) {
+            return Some(target.to_owned());
+        }
+        if self.cidrs.is_empty() {
+            return None;
+        }
+        let addrs = timeout(limit, tokio::net::lookup_host((host, port))).await.ok()?.ok()?;
+        self.excluded_address(addrs)
+    }
 
-        let lookup_target = (host.to_string(), port);
-        match timeout(timeout_value, tokio::net::lookup_host(lookup_target)).await {
-            Ok(Ok(addrs)) => addrs.into_iter().any(|addr| self.match_ip(&addr.ip())),
-            _ => false,
-        }
+    fn excluded_address(&self, mut addrs: impl Iterator<Item = std::net::SocketAddr>) -> Option<String> {
+        addrs.find(|addr| self.match_ip(&addr.ip())).map(|addr| addr.to_string())
     }
 
     pub fn match_domain(&self, host: &str) -> bool {
@@ -126,7 +127,7 @@ impl ExclusionMatcher {
         self.processes.iter().any(|ex| {
             let ex = canonical_process_name(ex);
             // Linux reports `comm`, cut at 15 bytes: a longer exclusion matches its prefix.
-            ex == p || (p.len() >= 15 && ex.len() > p.len() && ex.starts_with(&p))
+            ex == p || (cfg!(target_os = "linux") && p.len() == 15 && ex.len() > p.len() && ex.starts_with(&p))
         })
     }
 }
@@ -195,16 +196,25 @@ mod tests {
     #[test]
     fn truncated_linux_comm_matches_long_exclusion() {
         let m = process_matcher(&["NetworkManager-dispatcher"]);
-        assert!(m.match_process("networkmanager-"));
+        assert_eq!(m.match_process("networkmanager-"), cfg!(target_os = "linux"));
+        assert!(!m.match_process("networkmanager-dispatch"));
         assert!(!m.match_process("network"));
+    }
+
+    #[test]
+    fn only_the_excluded_dns_answer_can_go_direct() {
+        let mut m = matcher(&[]);
+        m.cidrs.push(parse_cidr("192.0.2.0/24").unwrap());
+        let addrs = ["198.51.100.1:443", "192.0.2.4:443"].into_iter().map(|s| s.parse().unwrap());
+        assert_eq!(m.excluded_address(addrs).as_deref(), Some("192.0.2.4:443"));
     }
 
     #[tokio::test]
     async fn an_excluded_program_bypasses_everything() {
         let mut m = matcher(&[]);
         let t = Duration::from_millis(10);
-        assert!(!m.should_bypass_target("example.com", 443, t).await);
+        assert_eq!(m.direct_target("example.com:443", t).await, None);
         m.bypass_all = true;
-        assert!(m.should_bypass_target("example.com", 443, t).await);
+        assert_eq!(m.direct_target("example.com:443", t).await.as_deref(), Some("example.com:443"));
     }
 }

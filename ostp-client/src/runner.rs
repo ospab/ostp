@@ -206,6 +206,29 @@ pub async fn run_client_core_with_logs(
 ) -> Result<()> {
     use portable_atomic::Ordering;
 
+    // Own the WFP session outside the retry loop: a failed TUN task must
+    // remove only the old interface permit, never the default blocks.
+    #[cfg(windows)]
+    let (config, config_rx, policy) = if config.mode == "tun" && config.kill_switch {
+        let mut pinned = config;
+        let mut addresses: Vec<_> = tokio::net::lookup_host(&pinned.ostp.server_addr).await?.collect();
+        addresses.sort_by_key(|a| a.is_ipv6());
+        let target = addresses.first().ok_or_else(|| anyhow::anyhow!("No VPN server address"))?;
+        if pinned.transport.tls_sni.is_none() {
+            pinned.transport.tls_sni = server_name_to_pin(&pinned.ostp.server_addr);
+        }
+        pinned.ostp.server_addr = target.to_string();
+        protected_exclusions(&mut pinned.exclusions);
+        let policy = ostp_tun::windows::kill::Policy::start(*target, &pinned.exclusions.ips)?;
+        if let Some(tx) = &logs {
+            let _ = tx.try_send("Kill switch active. Only explicit IPv4 exclusions bypass the tunnel.".into());
+        }
+        // Rules and routes are a single snapshot until manual reconnect.
+        (pinned, None, Some(policy))
+    } else {
+        (config, config_rx, None)
+    };
+
     const BACKOFF_SCHEDULE_SECS: [u64; 6] = [1, 2, 5, 10, 20, 30];
     // A run that stayed up at least this long counts as "was actually
     // connected", so a later drop restarts the backoff from the top instead
@@ -219,7 +242,9 @@ pub async fn run_client_core_with_logs(
         }
 
         let attempt_start = std::time::Instant::now();
-        let result = run_client_once(config.clone(), metrics.clone(), shutdown_rx_ext.clone(), config_rx.clone(), logs.clone()).await;
+        let result = run_client_once(config.clone(), metrics.clone(), shutdown_rx_ext.clone(), config_rx.clone(), logs.clone(),
+            #[cfg(windows)] policy.clone(),
+        ).await;
 
         if *shutdown_rx_ext.borrow() {
             // Shutdown was requested during (or right after) this attempt — honor it, don't retry.
@@ -232,7 +257,24 @@ pub async fn run_client_core_with_logs(
             Ok(()) => {}
             // Never retry a start that failed: the user fixes the cause and starts again.
             // Nor a session the server closed: the user chooses.
-            Err(RunError::Startup(e) | RunError::Closed(e)) => return Err(e),
+            Err(RunError::Startup(e) | RunError::Closed(e)) => {
+                #[cfg(windows)]
+                if policy.is_some() {
+                    let msg = format!("VPN stopped: {e}. Kill switch active until you disconnect.");
+                    tracing::error!("{msg}");
+                    eprintln!("{msg}");
+                    if let Some(tx) = &logs {
+                        let _ = tx.try_send(msg);
+                    }
+                    // Terminal failure with the packet filters still installed.
+                    metrics.connection_state.store(3, Ordering::Relaxed);
+                    let _ = shutdown_rx_ext.wait_for(|stop| *stop).await;
+                    // The reason was already logged. A user stop must not
+                    // surface as a new failure on the next helper session.
+                    return Ok(());
+                }
+                return Err(e);
+            }
             Err(RunError::Crashed(e)) => {
                 tracing::warn!("client run ended unexpectedly, will auto-reconnect: {e}");
                 if let Some(logs) = &logs {
@@ -272,12 +314,34 @@ enum RunError {
     Closed(anyhow::Error),
 }
 
+#[cfg(any(windows, test))]
+fn protected_exclusions(ex: &mut crate::config::ExclusionConfig) {
+    // A domain's CDN address may also host unrelated sites. Process rules
+    // use direct sockets and cannot be granted as device-wide routes either.
+    ex.domains.clear();
+    ex.processes.clear();
+    ex.ips.retain(|s| matches!(ostp_core::net::parse_cidr(s), Some(ostp_core::net::Cidr::V4(..))));
+}
+
+#[test]
+fn protected_mode_keeps_only_explicit_ipv4_routes() {
+    let mut ex = crate::config::ExclusionConfig {
+        domains: vec!["shared.example".into()],
+        processes: vec!["browser.exe".into()],
+        ips: vec!["192.0.2.0/24".into(), "2001:db8::/32".into(), "invalid".into(), "198.51.100.1".into()],
+    };
+    protected_exclusions(&mut ex);
+    assert!(ex.domains.is_empty() && ex.processes.is_empty());
+    assert_eq!(ex.ips, ["192.0.2.0/24", "198.51.100.1"]);
+}
+
 async fn run_client_once(
     mut config: crate::config::ClientConfig,
     metrics: Arc<BridgeMetrics>,
     mut shutdown_rx_ext: watch::Receiver<bool>,
     mut config_rx: Option<watch::Receiver<crate::config::ClientConfig>>,
     logs: Option<mpsc::Sender<String>>,
+    #[cfg(windows)] policy: Option<std::sync::Arc<ostp_tun::windows::kill::Policy>>,
 ) -> std::result::Result<(), RunError> {
     #[cfg(target_os = "windows")]
     if config.mode == "tun" && !is_admin() {
@@ -432,7 +496,7 @@ async fn run_client_once(
     let wintun_exclusions_rx = reload_rx.clone();
     let mut wintun_task = if config_clone.mode == "tun" {
         Some(tokio::spawn(async move {
-            tunnel::run_tun_tunnel(config_clone, wintun_shutdown_rx, wintun_exclusions_rx).await
+            tunnel::run_tun_tunnel(config_clone, wintun_shutdown_rx, wintun_exclusions_rx, #[cfg(windows)] policy).await
         }))
     } else {
         None

@@ -1,3 +1,4 @@
+import { stateFromCore, trafficPaths, routingSnapshot } from './connection.js';
 import { shouldAskDnsNotice, effectiveDns, filtersDns } from './dns_notice.js';
 import { trafficArgs, viaTunnelOn } from './app_traffic.js';
 import { classifyFetchError, cardMessage, shouldAskToSend, SEND_DIALOG } from './device_limit.js';
@@ -133,11 +134,6 @@ let pendingLinkExtras = null; // tun/dns/owndns/dnsall of a link opened in the e
 // ── DOM ───────────────────────────────────────────────────────────────
 const $ = id => document.getElementById(id);
 
-// The kill switch drops the default route, which works on Linux and macOS. On
-// Windows the route it added never won against the real default route, so the
-// option is not offered there (a firewall-based one is planned for 0.5.0).
-const KILL_SWITCH_AVAILABLE = !/Windows/i.test(navigator.userAgent);
-
 const homeScreen     = $('home-screen');
 const settingsScreen = $('settings-screen');
 const brandDot       = $('brand-dot');
@@ -204,7 +200,7 @@ pmServer.addEventListener('input', updateSniHint);
 
 // TLS only exists on UoT; its details only while it is on.
 function updateTlsVisibility() {
-  pmTlsGroup.style.display = pmTransport.value === 'uot' ? '' : 'none';
+  pmTlsGroup.classList.toggle('hidden', pmTransport.value !== 'uot');
   pmTlsFields.style.display = pmTls.checked ? '' : 'none';
 }
 pmTransport.addEventListener('change', updateTlsVisibility);
@@ -298,6 +294,10 @@ const inShowSpeed   = $('in-show-speed');
 const inSendHwid    = $('in-send-hwid');
 const inViaTunnel  = $('in-via-tunnel');
 const groupKillSwitch  = $('group-kill-switch');
+if (/Windows/i.test(navigator.userAgent)) {
+  groupKillSwitch.querySelector('.toggle-hint').textContent =
+    'Block direct traffic during reconnects. Only IPv4 exclusions apply. Protection ends on disconnect or helper exit.';
+}
 
 const inTtlDesync     = $('cs-ttl-desync');
 
@@ -370,13 +370,17 @@ function setState(next) {
   btnConnect.className = 'power-btn';
   brandDot.className   = 'brand-dot';
   statusText.className = 'status-label';
-  btnConnect.setAttribute('aria-label',
-    next === 'disconnected' ? 'Connect' : next === 'connecting' ? 'Connecting' : 'Disconnect');
+  $('blocked-notice').classList.toggle('hidden', next !== 'blocked');
   btnConnect.textContent = next === 'disconnected' ? 'Connect' : next === 'connecting' ? 'Cancel' : 'Disconnect';
 
   if (next === 'disconnected') {
     tunnelWasConnected = false;
     sessionProfile = null;
+    sessionSettings = null;
+    clearTimeout(hotReloadTimer);
+    samples.length = 0;
+    $('history-down').removeAttribute('d');
+    $('history-up').removeAttribute('d');
     infoRequested = false;
     statusText.textContent = 'Disconnected';
     uptimeText.textContent  = '';
@@ -391,11 +395,12 @@ function setState(next) {
     clearInterval(uptimeTimer); uptimeTimer = null;
     uptimeSecs = 0;
 
-  } else if (next === 'connecting') {
+  } else if (next === 'connecting' || next === 'blocked') {
     clearError();
     btnConnect.classList.add('connecting');
     brandDot.classList.add('connecting');
-    statusText.classList.add('is-connecting');
+    statusText.classList.add(next === 'blocked' ? 'is-blocked' : 'is-connecting');
+    if (next === 'blocked') btnConnect.textContent = 'Disconnect & unblock';
     statusText.textContent = statusTextFor(next);
     uptimeText.textContent = '';
     connInfo.classList.add('hidden');
@@ -438,6 +443,7 @@ function setState(next) {
 }
 
 function statusTextFor(state) {
+  if (state === 'blocked') return 'Traffic blocked';
   if (state === 'connecting') return tunnelWasConnected ? 'Reconnecting…' : 'Connecting…';
   return state === 'connected' ? 'Connected' : 'Disconnected';
 }
@@ -465,9 +471,9 @@ async function pollOnce() {
     if (!pollTimer) return;
     pollStalls = 0;
 
-    if      (code === 0) { setState('disconnected'); return; }
-    else if (code === 1) setState('connecting');
-    else if (code === 2) { setState('connected'); serverInfoTick(); }
+    setState(stateFromCore(code));
+    if (code !== 2) return;
+    serverInfoTick();
 
     const metrics = await invoke('get_metrics');
     if (metrics && pollTimer) {
@@ -487,6 +493,7 @@ async function pollOnce() {
       const dRecv = Math.max(0, recv - prevBytesRecv) / secs;
       const dSent = Math.max(0, sent - prevBytesSent) / secs;
       prevBytesRecv = recv; prevBytesSent = sent;
+      if (inShowSpeed.checked) plotTraffic(now, dRecv, dSent);
       liveDown.textContent = fmtBytes(dRecv) + '/s';
       liveUp.textContent   = fmtBytes(dSent) + '/s';
 
@@ -562,7 +569,7 @@ function buildConfig() {
       ipv4_address: '10.1.0.2/24',
       stack: 'ostp',
       dns: effectiveDns(active, s.dns),
-      kill_switch: !!s.killSwitch && KILL_SWITCH_AVAILABLE,
+      kill_switch: !!s.killSwitch,
     },
     exclude: {
       domains: listOf(s.exDomains),
@@ -632,17 +639,44 @@ let toggleBusy = false;
 // The profile the running connection was started with, to tell when the
 // selection or the profile itself changed since (it applies on reconnect).
 let sessionProfile = null;
+let sessionSettings = null;
+const samples = [];
+
+function plotTraffic(time, down, up) {
+  while (samples.length && (samples[0].time < time - 60000 || samples.at(-1).time > time)) samples.shift();
+  samples.push({ time, down, up });
+  const paths = trafficPaths(samples, time);
+  $('history-down').setAttribute('d', paths[0]);
+  $('history-up').setAttribute('d', paths[1]);
+}
+
+function routeSummary() {
+  const prefs = sessionSettings || loadClientSettings();
+  $('route-mode').textContent = prefs.tun ? 'TUN' : 'Local proxy';
+  const requested = prefs.tun && prefs.killSwitch;
+  $('route-detail').textContent = appState === 'blocked' ? 'Kill switch active'
+    : requested ? 'Kill switch enabled in settings' : 'Routing settings';
+}
+
 const profileSignature = id => JSON.stringify(profiles.find(p => p.id === id) || null);
 
 function updateReconnectNotice() {
-  const changed = appState !== 'disconnected' && sessionProfile !== null
-    && sessionProfile !== profileSignature(activeId);
+  routeSummary();
+  const use = $('profile-use');
+  use.disabled = !profiles.some(p => p.id === activeId) || toggleBusy;
+  use.textContent = appState === 'disconnected' ? 'Connect' :
+    (appState === 'connected' && sessionProfile && sessionProfile !== profileSignature(activeId) ? 'Switch profile' : 'View connection');
+  const profileChanged = sessionProfile !== null && sessionProfile !== profileSignature(activeId);
+  const pending = sessionSettings && routingSnapshot(sessionSettings) !== routingSnapshot(loadClientSettings());
+  const changed = appState !== 'disconnected' && (profileChanged || pending);
+  $('reconnect-notice').querySelector('.reconnect-title').textContent = profileChanged
+    ? 'Reconnect to switch profiles' : 'Reconnect to apply network settings';
   $('reconnect-notice').classList.toggle('hidden', !changed);
   $('btn-reconnect-idle').classList.toggle('hidden', changed || appState !== 'connected');
   const active = appState !== 'disconnected' && sessionProfile ? JSON.parse(sessionProfile) : null;
   const name = $('current-profile');
   name.textContent = active?.name || active?.server || '';
-  name.classList.toggle('hidden', !name.textContent || !changed);
+  name.classList.toggle('hidden', !name.textContent || !profileChanged);
 }
 
 // Stop and start again with the selected profile. One tunnel cannot hold
@@ -650,6 +684,11 @@ function updateReconnectNotice() {
 // Disconnect and Connect; this only saves the two clicks.
 async function reconnect() {
   if (toggleBusy || appState === 'disconnected') return;
+  const running = sessionSettings || loadClientSettings();
+  if (running.tun && running.killSwitch && !await confirmBox(
+    'Reconnect without continuous protection?',
+    'Manual reconnect stops the current tunnel. Traffic can go direct until the next kill switch starts.',
+    'Reconnect')) return;
   const btn = $('btn-reconnect');
   const label = $('btn-reconnect-label');
   const idle = $('btn-reconnect-idle');
@@ -704,6 +743,8 @@ async function handleToggle() {
     if (socksBad) { showError(socksBad + '. Change it under Settings → Connection.'); return; }
 
     sessionProfile = startingProfile;
+    sessionSettings = loadClientSettings();
+    lastAppliedTunnelConfig = routingSnapshot(sessionSettings);
     setState('connecting');
     try {
       await invoke('save_config', { jsonContent: JSON.stringify(cfg, null, 2) });
@@ -730,6 +771,7 @@ async function handleToggle() {
   } finally {
     toggleBusy = false;
     btnConnect.disabled = false;
+    updateReconnectNotice();
   }
 }
 
@@ -762,7 +804,10 @@ function showScreen(name) {
   });
   if (name === 'logs') renderLogs(true);
   // The screen the focus was on is gone; start from this one.
-  (target === homeScreen ? btnConnect : target.querySelector('button'))?.focus({ preventScroll: true });
+  const first = [...target.querySelectorAll('button, input, select, [tabindex="0"]')]
+    .find(el => !el.disabled && el.getClientRects().length);
+  (target === homeScreen ? btnConnect : first)?.focus({ preventScroll: true });
+  document.querySelector('.nav-button[aria-current=page]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
 // ── FIRST RUN ─────────────────────────────────────────────────────────
@@ -913,7 +958,7 @@ function importLinks(links, { baseName = '', serverId = null } = {}) {
 // Whether the tunnel is up through this host (a server being managed).
 function connectedThrough(host) {
   if (appState === 'disconnected') return false;
-  const p = profiles.find(x => x.id === activeId);
+  const p = sessionProfile ? JSON.parse(sessionProfile) : profiles.find(x => x.id === activeId);
   if (!p) return false;
   const h = String(p.server).replace(/:\d+$/, '').replace(/^\[|\]$/g, '');
   return h === host;
@@ -1005,6 +1050,7 @@ function renderDesktopProfiles() {
   placeholder.disabled = true;
   picker.replaceChildren(placeholder, ...groups.values());
   picker.value = active?.id || '';
+  $('find-profile').classList.toggle('hidden', !profiles.length);
   $('manage-profiles').classList.toggle('hidden', profiles.length > 0);
   picker.classList.toggle('hidden', profiles.length === 0);
   picker.labels[0]?.classList.toggle('hidden', profiles.length === 0);
@@ -1098,6 +1144,7 @@ function openProfileEditor(id) {
   }
   pmKey.type = 'password';
   profileModal.classList.remove('hidden');
+  profileModal.querySelector('.profile-fields').scrollTop = 0;
 }
 
 function saveProfileFromEditor() {
@@ -1905,6 +1952,19 @@ function renderCurrentRoom(c) {
     addr.className = 'member-addr';
     addr.textContent = m.address;
     main.append(name, addr);
+    if (m.address && m.address !== c.address) {
+      const copy = document.createElement('button');
+      copy.type = 'button';
+      copy.className = 'member-copy';
+      copy.textContent = m.address;
+      copy.title = 'Copy address';
+      copy.setAttribute('aria-label', 'Copy address ' + m.address);
+      copy.onclick = async () => {
+        try { await navigator.clipboard.writeText(m.address); showToast('Address copied', 'ok'); }
+        catch { showToast('Could not copy address', 'error'); }
+      };
+      addr.replaceWith(copy);
+    }
     const side = document.createElement('span');
     side.className = 'v-wrap';
     const st = document.createElement('span');
@@ -1922,6 +1982,17 @@ function renderCurrentRoom(c) {
     row.append(main, side);
     box.appendChild(row);
   }
+}
+
+function filterRooms() {
+  const field = $('room-filter');
+  const rooms = [...$('rooms-list').children];
+  const query = field.value.trim().toLowerCase();
+  field.classList.toggle('hidden', rooms.length < 5 && !query);
+  for (const row of rooms) {
+    row.classList.toggle('hidden', !row.querySelector('.room-name').textContent.toLowerCase().includes(query));
+  }
+  setHidden('room-no-match', !rooms.length || rooms.some(row => !row.classList.contains('hidden')));
 }
 
 function renderLobby(st) {
@@ -1951,6 +2022,7 @@ function renderLobby(st) {
     el.append(main, join);
     box.appendChild(el);
   }
+  filterRooms();
   setHidden('rooms-create-block', !st.userRooms);
   $('room-new-hint').textContent = `At least ${st.minPassword} characters`;
 }
@@ -2477,7 +2549,7 @@ function onUpdateProgress([done, total]) {
 function loadSettingsIntoForm() {
   const s = loadClientSettings();
   inTun.checked         = !!s.tun;
-  inKillSwitch.checked  = !!s.killSwitch && KILL_SWITCH_AVAILABLE;
+  inKillSwitch.checked  = !!s.killSwitch;
   inMtu.value           = s.mtu || '';
   inDns.value           = s.dns || '';
   inSocks.value         = s.socks || '';
@@ -2529,7 +2601,7 @@ function socksProblem(v) {
 function collectAndSaveSettings() {
   const s = {
     tun:          inTun.checked,
-    killSwitch:   inKillSwitch.checked && KILL_SWITCH_AVAILABLE,
+    killSwitch:   inKillSwitch.checked,
     mtu:          inMtu.value.trim(),
     dns:          inDns.value.trim(),
     socks:        inSocks.value.trim(),
@@ -2551,6 +2623,7 @@ function collectAndSaveSettings() {
   // Cheap and local: safe to run on every debounced keystroke.
   saveClientSettings(s);
   updateClientVisibility();
+  updateReconnectNotice();
 
   // Everything below talks to the OS or restarts the tunnel. Running it per
   // keystroke is what made typing in the exclusion fields lag by seconds: the
@@ -2574,17 +2647,24 @@ function collectAndSaveSettings() {
   // and on a much longer debounce: a reload is disruptive, so it should land
   // once the user has stopped editing rather than between keystrokes.
   if (appState === 'connected') {
-    const tunnelRelevant = JSON.stringify([
-      s.tun, s.killSwitch, s.mtu, s.dns, s.socks,
-      s.exDomains, s.exIps, s.exProcs, s.ttlDesync,
-    ]);
+    const tunnelRelevant = routingSnapshot(s);
+    clearTimeout(hotReloadTimer);
+    // A protected session has one policy snapshot. Never reload just half
+    // of it or enable a new mode without replacing the TUN device.
+    if (s.tun || sessionSettings?.tun || !sessionSettings) return;
     if (tunnelRelevant !== lastAppliedTunnelConfig) {
       clearTimeout(hotReloadTimer);
       hotReloadTimer = setTimeout(async () => {
-        lastAppliedTunnelConfig = tunnelRelevant;
-        if (!await persistConfig()) return;
+        if (appState !== 'connected' || sessionProfile !== profileSignature(activeId)) return;
+        const running = sessionSettings;
+        if (!await persistConfig() || running !== sessionSettings) return;
         try {
           const applied = await invoke('reload_tunnel');
+          if (applied && running === sessionSettings) {
+            sessionSettings = s;
+            lastAppliedTunnelConfig = tunnelRelevant;
+            updateReconnectNotice();
+          }
           showToast(applied ? 'Settings applied. TUN mode changes need a reconnect.' : 'Settings saved. Reconnect to apply them.', applied ? 'ok' : '');
         } catch (err) {
           showToast('Could not apply the settings to the running connection: ' + err, 'error');
@@ -2595,7 +2675,7 @@ function collectAndSaveSettings() {
 }
 
 function updateClientVisibility() {
-  groupKillSwitch.style.display  = inTun.checked && KILL_SWITCH_AVAILABLE ? 'flex' : 'none';
+  groupKillSwitch.style.display  = inTun.checked ? 'flex' : 'none';
 
   const showRtt = inShowRtt.checked;
   const showSpeed = inShowSpeed.checked;
@@ -2612,7 +2692,18 @@ function updateClientVisibility() {
   
   if (sep1) sep1.style.display = (showRtt && showSpeed) ? 'block' : 'none';
   if (sep2) sep2.style.display = showSpeed ? 'block' : 'none';
-  if (container) container.style.display = (showRtt || showSpeed) ? 'flex' : 'none';
+  if (container) container.style.display = (showRtt || showSpeed) ? 'grid' : 'none';
+  $('speed-history').classList.toggle('hidden', !showSpeed);
+  const strict = /Windows/i.test(navigator.userAgent) && inTun.checked && inKillSwitch.checked;
+  $('routing-policy').textContent = strict
+    ? 'Only IPv4 addresses and subnets bypass the VPN. Other rules are saved but paused.'
+    : 'Matching traffic goes outside the VPN.';
+  $('routing-policy').classList.toggle('guarded', strict);
+  for (const field of [inExDomains, inExProcs]) {
+    const label = field.labels[0];
+    label.dataset.base ??= label.textContent;
+    label.textContent = label.dataset.base + (strict ? ' (paused)' : '');
+  }
   renderQueueDelay();
 }
 
@@ -2636,7 +2727,7 @@ function appendLog(level, value) {
   }
   message = message.replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '').slice(0, 2048);
   if (!message) return;
-  desktopLogs.push({ level, message, time: new Date().toLocaleTimeString() });
+  desktopLogs.push({ level, message, time: new Date().toLocaleTimeString('en-GB', { hour12: false }) });
   if (desktopLogs.length > desktopLogLimit) desktopLogs.shift();
   if (logPaused || !$('logs-screen').classList.contains('active') || logFrame !== null) return;
   logFrame = requestAnimationFrame(() => { logFrame = null; renderLogs(); });
@@ -2650,6 +2741,7 @@ function renderLogs(force = false) {
   const errors = $('log-level').value === 'errors';
   displayedLogs = desktopLogs.filter(event =>
     (!errors || event.level !== 'info') && event.message.toLowerCase().includes(query));
+  $('event-count').textContent = displayedLogs.length + ' of ' + desktopLogs.length;
   const fragment = document.createDocumentFragment();
   for (const entry of displayedLogs) {
     const row = document.createElement('div');
@@ -2672,6 +2764,31 @@ function renderLogs(force = false) {
 }
 
 function setupDesktopNavigation() {
+  $('room-filter').oninput = filterRooms;
+  $('profile-use').onclick = () => {
+    showScreen('home');
+    if (appState === 'disconnected') handleToggle();
+    else if (appState === 'connected' && sessionProfile && sessionProfile !== profileSignature(activeId)) reconnect();
+  };
+  $('blocked-logs').onclick = () => showScreen('logs');
+  $('route-summary').onclick = () => {
+    showScreen('more');
+    document.querySelector('[data-setting-tab=connection]').click();
+    inTun.focus();
+  };
+  const searchProfiles = () => {
+    showScreen('settings');
+    $('profile-search').focus();
+    $('profile-search').select();
+  };
+  $('find-profile').onclick = searchProfiles;
+  document.addEventListener('keydown', event => {
+    if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k' || !profiles.length) return;
+    if (document.querySelector('.modal-overlay:not(.hidden), dialog[open]')) return;
+    if (!homeScreen.classList.contains('active') && !settingsScreen.classList.contains('active')) return;
+    event.preventDefault();
+    searchProfiles();
+  });
   $('quick-profile').addEventListener('change', event => {
     const profile = profiles.find(item => item.id === event.target.value);
     if (profile) selectProfile(profile);
@@ -2681,11 +2798,31 @@ function setupDesktopNavigation() {
     btnAddProfile.click();
   });
   document.querySelectorAll('.nav-button').forEach(button => {
+    button.title = button.textContent.trim();
+    button.setAttribute('aria-label', button.title);
     button.addEventListener('click', () => showScreen(button.dataset.screen));
   });
-  document.querySelectorAll('[data-setting-tab]').forEach(button => {
+  const tabs = [...document.querySelectorAll('[data-setting-tab]')];
+  tabs.forEach(button => {
+    const name = button.dataset.settingTab;
+    const panel = document.querySelector('[data-setting-panel="' + name + '"]');
+    button.id = 'tab-' + name;
+    panel.id = 'panel-' + name;
+    button.setAttribute('aria-controls', panel.id);
+    panel.setAttribute('aria-labelledby', button.id);
+    button.tabIndex = button.classList.contains('active') ? 0 : -1;
+    button.onkeydown = event => {
+      const i = tabs.indexOf(button);
+      const next = { ArrowRight: (i+1)%tabs.length, ArrowLeft: (i+tabs.length-1)%tabs.length,
+        Home: 0, End: tabs.length-1 }[event.key];
+      if (!Number.isInteger(next)) return;
+      event.preventDefault();
+      tabs[next].click();
+      tabs[next].focus();
+    };
     button.addEventListener('click', () => {
       document.querySelectorAll('[data-setting-tab]').forEach(tab => {
+        tab.tabIndex = tab === button ? 0 : -1;
         tab.classList.toggle('active', tab === button);
         tab.setAttribute('aria-selected', String(tab === button));
       });
@@ -2719,6 +2856,7 @@ function setupDesktopNavigation() {
 // ── INIT ──────────────────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', async () => {
   setupDesktopNavigation();
+  loadSettingsIntoForm();
 
   // Render profiles
   renderProfiles();
@@ -2731,7 +2869,8 @@ window.addEventListener('DOMContentLoaded', async () => {
   try {
     const code = await invoke('get_tunnel_status');
     if (code > 0) {
-      setState(code === 1 ? 'connecting' : 'connected');
+      sessionProfile = profileSignature(activeId);
+      setState(stateFromCore(code));
       startPolling();
     }
   } catch { /* not in Tauri */ }

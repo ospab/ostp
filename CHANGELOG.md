@@ -8,13 +8,17 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
-### Changed
-- The desktop connection screen uses a single profile picker and shows queue delay separately when it is high. Profile search stays visible, and the log toolbar separates filters from actions.
+### Added
+- Windows TUN has an optional kill switch. It keeps IPv4 and IPv6 blocked outside the tunnel during reconnects. Only explicit IPv4 exclusions apply.
 
 ### Changed
+- The profile editor keeps Save and Cancel visible and places TLS options beside the connection fields in wide windows.
+- Updated desktop navigation, profiles, room search and address copying, server management, diagnostics, logs, settings and dialogs. The connection screen shows a minute of traffic, pending settings and a separate blocked state. Windows and Linux TUN no longer bypass shared CDN addresses for domain rules. Long process names require an exact match outside Linux.
+- The desktop connection screen uses a single profile picker and shows queue delay separately when it is high. Profile search stays visible, and the log toolbar separates filters from actions.
 - Desktop now uses a sidebar and separate screens for connection, profiles, rooms, servers, network checks, logs and settings. The connection log includes live core events and can be filtered, paused and copied.
 
 ### Fixed
+- Proxy IP exclusions use the exact matched DNS result for direct connections. The desktop applies display preferences at startup, keeps navigation visible in small windows and warns before interrupting protection on a manual reconnect.
 - Relay startup now requires both TCP and UDP listeners. UDP replies use the original listener, upstream resolution runs outside the receive loop, and both transports enforce concurrent session and admission limits across listeners.
 
 ## [0.5.1] - 2026-12-22

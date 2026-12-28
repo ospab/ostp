@@ -8,8 +8,9 @@ pub async fn run_tun_tunnel(
     config: crate::config::ClientConfig,
     shutdown: tokio::sync::watch::Receiver<bool>,
     exclusions_rx: tokio::sync::watch::Receiver<crate::config::ExclusionConfig>,
+    #[cfg(windows)] policy: Option<std::sync::Arc<ostp_tun::windows::kill::Policy>>,
 ) -> anyhow::Result<()> {
-    native_handler::run_native_tunnel(config, shutdown, exclusions_rx).await
+    native_handler::run_native_tunnel(config, shutdown, exclusions_rx, #[cfg(windows)] policy).await
 }
 
 use tokio::sync::{mpsc, watch};
