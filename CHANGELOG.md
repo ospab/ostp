@@ -8,6 +8,7 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+- Workbench, Dashboard and Focus now rearrange the controls, lists, settings and diagnostics throughout the app.
 - Added a layout selector in General settings to compare four arrangements of the desktop interface.
 - Desktop uses one layout with a persistent sidebar and bounded window resizing. The connection and room screens use fewer framed sections.
 - Refined desktop typography, navigation, connection controls, profile details and traffic chart spacing across window sizes.

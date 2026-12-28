@@ -457,6 +457,7 @@ function setState(next) {
     queueDelay = 0;
     renderQueueDelay();
   }
+  syncActivityDisclosure();
   updateReconnectNotice();
   // The Rooms button of a subscription exists only while connected.
   if (settingsScreen.classList.contains('active')) renderSubs();
@@ -2574,10 +2575,33 @@ function onUpdateProgress([done, total]) {
 const DESKTOP_LAYOUT_KEY = 'ostp_desktop_layout';
 const desktopLayout = $('desktop-layout');
 
+const activity = $('focus-activity');
+const trafficTotals = $('traffic-totals');
+const homeLayout = $('home-screen');
+const legacyLayouts = new Map([
+  ['toolbar', 'dashboard'], ['right', 'workbench'], ['split', 'focus'],
+]);
+
 function applyDesktopLayout(value) {
-  const valid = Array.from(desktopLayout.options).some(option => option.value === value);
-  desktopLayout.value = valid ? value : 'sidebar';
+  const requested = legacyLayouts.get(value) ?? value;
+  const valid = Array.from(desktopLayout.options).some(option => option.value === requested);
+  desktopLayout.value = valid ? requested : 'sidebar';
   document.body.dataset.layout = desktopLayout.value;
+  // Move the existing controls and chart so every layout shares live data,
+  // focusable controls and the same event handlers.
+  if (desktopLayout.value === 'focus') {
+    activity.append(connInfo, trafficTotals);
+  } else {
+    activity.after(connInfo);
+    if (desktopLayout.value === 'dashboard') connInfo.append(trafficTotals);
+    else homeLayout.append(trafficTotals);
+  }
+  syncActivityDisclosure();
+}
+
+function syncActivityDisclosure() {
+  activity.classList.toggle('hidden',
+    desktopLayout.value !== 'focus' || connInfo.classList.contains('hidden'));
 }
 
 applyDesktopLayout(readJson(DESKTOP_LAYOUT_KEY, 'sidebar'));

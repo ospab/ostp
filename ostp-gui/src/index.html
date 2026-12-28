@@ -95,6 +95,10 @@
           </button>
         </div>
 
+        <details id="focus-activity" class="focus-activity hidden">
+          <summary>Traffic and latency</summary>
+        </details>
+
         <!-- Connection info (visible when connected) -->
         <div id="connection-info" class="connection-info hidden">
           <div class="server-badge">
@@ -143,7 +147,7 @@
       </main>
 
       <!-- Total traffic bar -->
-      <footer class="metrics-bar">
+      <footer class="metrics-bar" id="traffic-totals">
         <div class="metric">
           <div class="metric-icon down-icon">
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
@@ -324,10 +328,10 @@
             <label class="field-label" for="desktop-layout">Window layout</label>
             <div class="layout-options">
               <select id="desktop-layout" class="field-input compact">
-                <option value="sidebar">Left sidebar</option>
-                <option value="toolbar">Top navigation</option>
-                <option value="right">Right sidebar</option>
-                <option value="split">Split workspace</option>
+                <option value="sidebar">Classic</option>
+                <option value="workbench">Workbench</option>
+                <option value="dashboard">Dashboard</option>
+                <option value="focus">Focus</option>
               </select>
               <button type="button" class="btn secondary" id="preview-layout">View connection</button>
             </div>
@@ -679,6 +683,7 @@
 
     <section id="logs-screen" class="screen">
       <header class="topbar"><h1 class="topbar-title">Logs</h1><span id="event-count"></span></header>
+      <div class="log-workspace">
       <div class="log-tools">
         <div class="log-filters">
         <input id="log-search" class="field-input compact" type="search" aria-label="Search logs" placeholder="Search logs" />
@@ -693,6 +698,7 @@
         </div>
       </div>
       <div id="log-list" class="log-list" tabindex="0" aria-label="Connection log"></div>
+      </div>
     </section>
     </div>
 
