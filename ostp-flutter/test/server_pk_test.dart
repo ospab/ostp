@@ -12,6 +12,13 @@ void main() {
   final good = _key(List.filled(32, 1));
   final other = _key(List.generate(32, (i) => i * 8 + 3));
 
+  test('unknown explicit carriers are rejected before legacy TLS inference', () {
+    for (final query in ['type=ws', 'type=', 'type=quic&tls=1']) {
+      expect(() => ShareLink.parse('ostp://example@localhost:443?$query'), throwsFormatException);
+    }
+    expect(ShareLink.parse('ostp://example@localhost:443?type=http').transport, 'uot');
+  });
+
   test('a key of 32 bytes in base64url is accepted as written', () {
     expect(good.length, 43);
     expect(checkServerKey(good), good);

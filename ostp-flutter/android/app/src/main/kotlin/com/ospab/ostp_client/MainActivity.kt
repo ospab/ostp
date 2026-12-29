@@ -80,6 +80,13 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(@NonNull flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+            if (OstpVpnService.linkState == 3 &&
+                (call.method == "checkForUpdates" || call.method == "downloadUpdate" ||
+                    call.method == "fetchSubscription") && call.argument<Boolean>("viaTunnel") == true
+            ) {
+                result.error("VPN_BLOCKED", "Traffic is blocked after the VPN stopped.", null)
+                return@setMethodCallHandler
+            }
             when (call.method) {
                 "saveConfig" -> {
                     val configJson = call.argument<String>("configJson")
@@ -133,7 +140,19 @@ class MainActivity : FlutterActivity() {
                     try { finishActivity(VPN_REQUEST_CODE) } catch (_: Throwable) {}
                     result.success(true)
                 }
+                "openVpnSettings" -> {
+                    try {
+                        startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))
+                        result.success(null)
+                    } catch (e: Exception) {
+                        result.error("VPN_SETTINGS", e.message, null)
+                    }
+                }
                 "stopTunnel" -> {
+                    if (OstpVpnService.instance?.systemManagesVpn() == true) {
+                        result.error("ALWAYS_ON", "Turn off Always-on VPN in Android VPN settings to disconnect.", null)
+                        return@setMethodCallHandler
+                    }
                     try {
                         val intent = Intent(this, OstpVpnService::class.java)
                         intent.action = "STOP"
@@ -164,7 +183,14 @@ class MainActivity : FlutterActivity() {
                 }
                 "getMetrics" -> {
                     try {
-                        val metrics = net.ostp.client.OstpClientSdk.getMetrics()
+                        val metrics = if (OstpVpnService.linkState == 3) {
+                            val raw = runCatching { net.ostp.client.OstpClientSdk.getMetrics() }.getOrNull()
+                            val data = runCatching { org.json.JSONObject(raw ?: "{}") }
+                                .getOrElse { org.json.JSONObject() }
+                            data.put("connection_state", 3).toString()
+                        } else {
+                            net.ostp.client.OstpClientSdk.getMetrics()
+                        }
                         result.success(metrics ?: "{}")
                     } catch (e: Throwable) {
                         // Surfaced into the in-app log viewer (not just logcat) so a

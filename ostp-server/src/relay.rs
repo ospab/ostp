@@ -802,19 +802,7 @@ async fn send_one(
         dispatcher.outbound_to_session(session_id, stream_id, payload)?
     };
     if let Some((frame, peer_addr)) = outbound {
-        let mut sent_tcp = false;
-        {
-            let map = tcp_map.read().await;
-            if let Some(tx) = map.get(&peer_addr) {
-                crate::queue_to_tcp(tx, frame.clone(), urgency);
-                sent_tcp = true;
-            }
-        }
-        if !sent_tcp {
-            if let Err(e) = socket.send_to(&frame, peer_addr).await {
-                crate::logs::send_failed(peer_addr, &e);
-            }
-        }
+        crate::transport::send_reply(tcp_map, socket, peer_addr, frame, urgency).await;
     }
     Ok(())
 }

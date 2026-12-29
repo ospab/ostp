@@ -208,6 +208,10 @@ pub async fn run_client_core_with_logs(
 
     // Own the WFP session outside the retry loop: a failed TUN task must
     // remove only the old interface permit, never the default blocks.
+    let carrier = crate::transport::CarrierKind::from_config(&config.transport)?;
+    #[cfg(not(windows))]
+    let _ = carrier;
+
     #[cfg(windows)]
     let (config, config_rx, policy) = if config.mode == "tun" && config.kill_switch {
         let mut pinned = config;
@@ -219,7 +223,9 @@ pub async fn run_client_core_with_logs(
         }
         pinned.ostp.server_addr = target.to_string();
         protected_exclusions(&mut pinned.exclusions);
-        let policy = ostp_tun::windows::kill::Policy::start(*target, &pinned.exclusions.ips, shutdown_rx_ext.clone())?;
+        let policy = ostp_tun::windows::kill::Policy::start(
+            *target, carrier.is_reliable(), &pinned.exclusions.ips, shutdown_rx_ext.clone(),
+        )?;
         if let Some(tx) = &logs {
             let _ = tx.try_send("Kill switch active. Only explicit IPv4 exclusions bypass the tunnel.".into());
         }

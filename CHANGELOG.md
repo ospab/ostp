@@ -8,6 +8,11 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+- Android can start the saved profile through system Always-on VPN. If the in-process core stops, Android keeps routes up and shows a blocked state.
+- Windows TUN refuses partial DNS and IPv6 firewall setup. Kill Switch limits its server exception to the selected transport and executable.
+- Reject unknown explicit carrier values in links. Share carrier operations across UDP and UoT while preserving their wire formats.
+
+
 - Documented the proposed carrier adapter interface and the compatibility checks required when adding a transport.
 
 - Added Send feedback in Android More settings, using the same address and subject as desktop.

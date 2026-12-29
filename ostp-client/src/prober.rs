@@ -12,7 +12,6 @@
 //! this to authorized clients.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -108,7 +107,7 @@ async fn connect_udp(target_ip: IpAddr, port: u16, ttl: Option<u32>) -> anyhow::
     }
     let connect_addr = SocketAddr::new(target_ip, port);
     socket.connect(connect_addr).await?;
-    Ok(Transport::Udp(Arc::new(socket)))
+    Ok(Transport::udp(socket))
 }
 
 /// Waits briefly for a foreign-bytes note from a UoT connection's reader

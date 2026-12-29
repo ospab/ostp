@@ -1,7 +1,7 @@
 //! Static blocks survive helper failure until explicit recovery or BFE shutdown.
 //! All outside access, including exclusions, belongs to the dynamic session.
 use anyhow::{bail, Result};
-use std::{net::SocketAddr, ptr::{null, null_mut}, sync::Arc};
+use std::{net::SocketAddr, os::windows::ffi::OsStrExt, ptr::{null, null_mut}, sync::Arc};
 use windows_sys::{core::GUID, Win32::{Foundation::HANDLE, NetworkManagement::{
     IpHelper::ConvertInterfaceIndexToLuid, Ndis::NET_LUID_LH, WindowsFilteringPlatform::*,
 }, System::Rpc::RPC_C_AUTHN_WINNT}};
@@ -58,6 +58,24 @@ fn port(key: GUID, n: u16) -> Condition {
 
 fn protocol(n: u8) -> Condition {
     equal(FWPM_CONDITION_IP_PROTOCOL, FWP_UINT8, Value { uint8: n })
+}
+
+struct AppId(*mut FWP_BYTE_BLOB);
+
+impl AppId {
+    fn current() -> Result<Self> {
+        let path: Vec<u16> = std::env::current_exe()?.as_os_str().encode_wide().chain([0]).collect();
+        let mut id = null_mut();
+        unsafe { check(FwpmGetAppIdFromFileName0(path.as_ptr(), &mut id))?; }
+        Ok(Self(id))
+    }
+}
+
+impl Drop for AppId {
+    fn drop(&mut self) {
+        let mut ptr = self.0.cast();
+        unsafe { FwpmFreeMemory0(&mut ptr) };
+    }
 }
 
 impl Engine {
@@ -124,7 +142,7 @@ impl Engine {
         Ok(())
     }
 
-    fn stage_permits(&self, server: SocketAddr, ips: &[String]) -> Result<()> {
+    fn stage_permits(&self, server: SocketAddr, tcp: bool, ips: &[String]) -> Result<()> {
         unsafe {
             for (i, layer) in LAYERS.into_iter().enumerate() {
                 let (client, router) = if i == 0 { (68, 67) } else { (546, 547) };
@@ -136,15 +154,25 @@ impl Engine {
                 self.add(LAYERS[1], &mut [protocol(58), port(FWPM_CONDITION_IP_LOCAL_PORT, ty)])?;
             }
             let remote = port(FWPM_CONDITION_IP_REMOTE_PORT, server.port());
+            let transport = protocol(if tcp { 6 } else { 17 });
+            let app_id = AppId::current()?;
+            let mut other_app = equal(FWPM_CONDITION_ALE_APP_ID, FWP_BYTE_BLOB_TYPE, Value { byteBlob: app_id.0 });
+            other_app.matchType = FWP_MATCH_NOT_EQUAL;
+            // ALE knows the owning executable. The transport layer still
+            // enforces interface, address and protocol for outgoing packets.
             match server {
                 SocketAddr::V4(v4) => {
                     let ip = equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_UINT32, Value { uint32: u32::from(*v4.ip()) });
-                    self.add(LAYERS[0], &mut [ip, remote])?;
+                    self.insert(FWPM_LAYER_ALE_AUTH_CONNECT_V4, GUID::default(), false,
+                        &mut [ip, remote, transport, other_app])?;
+                    self.add(LAYERS[0], &mut [ip, remote, transport])?;
                 }
                 SocketAddr::V6(v6) => {
                     let mut addr = FWP_BYTE_ARRAY16 { byteArray16: v6.ip().octets() };
                     let ip = equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_BYTE_ARRAY16_TYPE, Value { byteArray16: &mut addr });
-                    self.add(LAYERS[1], &mut [ip, remote])?;
+                    self.insert(FWPM_LAYER_ALE_AUTH_CONNECT_V6, GUID::default(), false,
+                        &mut [ip, remote, transport, other_app])?;
+                    self.add(LAYERS[1], &mut [ip, remote, transport])?;
                 }
             }
             for text in ips {
@@ -183,7 +211,7 @@ fn remove_blocks() -> Result<()> {
 }
 
 impl Policy {
-    pub fn start(server: SocketAddr, ips: &[String], stop: tokio::sync::watch::Receiver<bool>) -> Result<Arc<Self>> {
+    pub fn start(server: SocketAddr, tcp: bool, ips: &[String], stop: tokio::sync::watch::Receiver<bool>) -> Result<Arc<Self>> {
         let base = Engine::begin(false)?;
         base.stage_blocks([&mut [], &mut []]).map_err(|e| anyhow::anyhow!(
             "{e}. If a previous tunnel crashed, use Settings > Connection > Release emergency block."
@@ -192,7 +220,7 @@ impl Policy {
         // Never open a gap. Failure in the second transaction leaves the block.
         let permits = (|| -> Result<Engine> {
             let permits = Engine::begin(true)?;
-            permits.stage_permits(server, ips)?;
+            permits.stage_permits(server, tcp, ips)?;
             permits.commit()?;
             Ok(permits)
         })().map_err(|e| anyhow::anyhow!(
@@ -250,7 +278,7 @@ fn windows_accepts_protected_session_filters() {
     for endpoint in ["192.0.2.1:443", "[2001:db8::1]:443"] {
         let base = Engine::begin(false).unwrap();
         base.stage_blocks([&mut [], &mut []]).unwrap();
-        base.stage_permits(endpoint.parse().unwrap(), &["198.51.100.0/24".into()]).unwrap();
+        base.stage_permits(endpoint.parse().unwrap(), true, &["198.51.100.0/24".into()]).unwrap();
         unsafe { check(FwpmTransactionAbort0(base.0)).unwrap(); }
     }
     verify_static_block_lifetime();

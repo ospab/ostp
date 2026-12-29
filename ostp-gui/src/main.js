@@ -1304,8 +1304,13 @@ function parseOstpLink(raw) {
     const eq = pair.indexOf('=');
     const k = eq >= 0 ? pair.slice(0, eq) : pair;
     const v = linkDecode(eq >= 0 ? pair.slice(eq + 1) : '');
-    if (k === 'type') out.transport = ['uot', 'tcp', 'http'].includes(v.toLowerCase()) ? 'uot' : 'udp';
-    else if (k === 'tls') out.tls = truthy(v);
+    if (k === 'type') {
+      const type = v.toLowerCase();
+      if (!['udp', 'uot', 'tcp', 'http'].includes(type)) {
+        throw new Error('Unsupported carrier in link: expected udp or uot');
+      }
+      out.transport = type === 'udp' ? 'udp' : 'uot';
+    } else if (k === 'tls') out.tls = truthy(v);
     else if (k === 'sni') out.tls_sni = v;
     else if (k === 'insecure') out.tls_insecure = truthy(v);
     else if (k === 'path') out.ws_path = v;

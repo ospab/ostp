@@ -106,7 +106,11 @@ class ShareLink {
       final v = _decode(eq >= 0 ? pair.substring(eq + 1) : '');
       switch (k) {
         case 'type':
-          link.transport = const {'uot', 'tcp', 'http'}.contains(v.toLowerCase()) ? 'uot' : 'udp';
+          final type = v.toLowerCase();
+          if (!const {'udp', 'uot', 'tcp', 'http'}.contains(type)) {
+            throw const FormatException('Unsupported carrier in link: expected udp or uot');
+          }
+          link.transport = type == 'udp' ? 'udp' : 'uot';
           break;
         case 'tls':
           link.tls = _truthy(v);

@@ -144,8 +144,9 @@ impl ShareLink {
             match k {
                 "type" => {
                     link.transport = match v.to_ascii_lowercase().as_str() {
+                        "udp" => LinkTransport::Udp,
                         "uot" | "tcp" | "http" => LinkTransport::Uot,
-                        _ => LinkTransport::Udp,
+                        _ => bail!("unsupported carrier in link: expected udp or uot"),
                     }
                 }
                 "tls" => link.tls = truthy(&v),
@@ -231,6 +232,13 @@ mod tests {
     use super::*;
 
     /// The hand-built forms the constructors replaced.
+    #[test]
+    fn rejects_explicit_unknown_carriers_even_with_tls() {
+        for query in ["type=ws", "type=", "type=quic&tls=1", "type=udp&type=ws"] {
+            assert!(ShareLink::parse(&format!("ostp://test@localhost:443?{query}")).is_err());
+        }
+    }
+
     #[test]
     fn constructors_match_the_old_hand_built_links() {
         for (key, host, port, path, owndns) in [

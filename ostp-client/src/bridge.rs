@@ -101,10 +101,6 @@ pub struct BridgeMetrics {
     pub queue_ms: portable_atomic::AtomicU32,
 }
 
-async fn send_datagram(socket: &crate::transport::Transport, frame: &Bytes, _webrtc_masquerade: bool) -> std::io::Result<usize> {
-    socket.send(frame).await
-}
-
 /// The datagram for the next handshake send. The first send is `first` as the
 /// machine built it; each later one is a v6 handshake sealed anew (same Noise
 /// message, new nonce and padding). A v5 handshake, which has no such resend,
@@ -283,7 +279,7 @@ fn spawn_session_receiver(
 ) -> tokio::task::AbortHandle {
     tokio::spawn(async move {
         let mut buf = vec![0_u8; 65535];
-        let is_uot = matches!(socket, crate::transport::Transport::Uot { .. });
+        let is_uot = socket.kind().is_reliable();
         loop {
             match socket.recv(&mut buf).await {
                 Ok(n) => {
@@ -750,7 +746,7 @@ impl Bridge {
 
         let Collected { frames, streams, datagrams, resets, closed } = Collected::from(initial_action);
         for frame in frames {
-            let _ = send_datagram(&session.socket, &frame, false).await;
+            let _ = session.socket.send(&frame).await;
             self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
         }
         for (wire_stream_id, dec_payload) in streams {
@@ -1050,7 +1046,7 @@ impl Bridge {
         let Some(session) = self.sessions.get_mut(index) else { return };
         let payload = Bytes::from(msg.encode());
         if let Ok(ProtocolAction::SendDatagram(frame)) = session.machine.on_event(OstpEvent::Outbound(0, payload)) {
-            let _ = send_datagram(&session.socket, &frame, self.transport_mode == "udp").await;
+            let _ = session.socket.send(&frame).await;
             self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
         }
     }
@@ -1066,14 +1062,14 @@ impl Bridge {
         let event = if datagram && v6 { OstpEvent::OutboundDatagram(stream_id, payload) } else { OstpEvent::Outbound(stream_id, payload) };
         match session.machine.on_event(event) {
             Ok(ProtocolAction::SendDatagram(frame)) => {
-                if send_datagram(&session.socket, &frame, self.transport_mode == "udp").await.is_ok() {
+                if session.socket.send(&frame).await.is_ok() {
                     self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
                 }
             }
             Ok(ProtocolAction::Multiple(list)) => {
                 for item in list {
                     if let ProtocolAction::SendDatagram(frame) = item {
-                        if send_datagram(&session.socket, &frame, self.transport_mode == "udp").await.is_ok() {
+                        if session.socket.send(&frame).await.is_ok() {
                             self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
                         }
                     }
@@ -1274,7 +1270,7 @@ impl Bridge {
     async fn close_sessions(&mut self) {
         for session in self.sessions.iter_mut() {
             if let Ok(ProtocolAction::SendDatagram(frame)) = session.machine.on_event(OstpEvent::Close) {
-                let send = send_datagram(&session.socket, &frame, false);
+                let send = session.socket.send(&frame);
                 let _ = tokio::time::timeout(Duration::from_millis(300), send).await;
             }
         }
@@ -1346,7 +1342,7 @@ impl Bridge {
                         // rather than at its idle timeout.
                         for session in standby.sessions.iter_mut() {
                             if let Ok(ProtocolAction::SendDatagram(frame)) = session.machine.on_event(OstpEvent::Close) {
-                                let _ = send_datagram(&session.socket, &frame, false).await;
+                                let _ = session.socket.send(&frame).await;
                             }
                         }
                     }
@@ -1735,7 +1731,7 @@ impl Bridge {
             let bits = rooms | if session.machine.is_v6() { FEATURE_SERVER_INFO } else { FEATURE_FLOW_CONTROL | FEATURE_SERVER_INFO };
             let payload = Bytes::from(RelayMessage::Features(bits).encode());
             if let Ok(ProtocolAction::SendDatagram(frame)) = session.machine.on_event(OstpEvent::Outbound(0, payload)) {
-                let _ = send_datagram(&session.socket, &frame, false).await;
+                let _ = session.socket.send(&frame).await;
                 self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
             }
         }
@@ -1748,7 +1744,7 @@ impl Bridge {
         let Some(session) = self.sessions.get_mut(index) else { return };
         let payload = Bytes::from(RelayMessage::InfoRequest.encode());
         if let Ok(ProtocolAction::SendDatagram(frame)) = session.machine.on_event(OstpEvent::Outbound(0, payload)) {
-            let _ = send_datagram(&session.socket, &frame, false).await;
+            let _ = session.socket.send(&frame).await;
             self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
         }
     }
@@ -1759,7 +1755,7 @@ impl Bridge {
             for msg in [RelayMessage::Ping(ts), RelayMessage::KeepAlive] {
                 let payload = Bytes::from(msg.encode());
                 if let Ok(ProtocolAction::SendDatagram(frame)) = session.machine.on_event(OstpEvent::Outbound(0, payload)) {
-                    let _ = send_datagram(&session.socket, &frame, false).await;
+                    let _ = session.socket.send(&frame).await;
                     self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
                 }
             }
@@ -1779,7 +1775,7 @@ impl Bridge {
                 Ok(action) => {
                     let collected = Collected::from(action);
                     for frame in collected.frames {
-                        let _ = send_datagram(&session.socket, &frame, false).await;
+                        let _ = session.socket.send(&frame).await;
                         self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
                     }
                     resets.extend(collected.resets.into_iter().map(|stream| (index, stream)));
@@ -1923,7 +1919,7 @@ impl Bridge {
             };
             match session.machine.on_event(event) {
                 Ok(ProtocolAction::SendDatagram(frame)) => {
-                    if send_datagram(&session.socket, &frame, self.transport_mode == "udp" ).await.is_ok() {
+                    if session.socket.send(&frame).await.is_ok() {
                         self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
                         tracing::trace!("Outbound datagram sent stream_id={stream_id} bytes={}", frame.len());
                     }
@@ -1932,7 +1928,7 @@ impl Bridge {
                     let mut sent = 0usize;
                     for item in list {
                         if let ProtocolAction::SendDatagram(frame) = item {
-                            if send_datagram(&session.socket, &frame, self.transport_mode == "udp" ).await.is_ok() {
+                            if session.socket.send(&frame).await.is_ok() {
                                 self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
                                 sent += 1;
                             }
@@ -2096,7 +2092,7 @@ impl Bridge {
                 self.mtu,
             ))?;
             // UoT and TLS ride TCP: no timer-driven resends (TCP over TCP).
-            machine.set_reliable_carrier(self.transport_mode != "udp");
+            machine.set_reliable_carrier(socket.kind().is_reliable());
             machine.set_delay_on_reliable(true);
 
             let start = Instant::now();
@@ -2120,7 +2116,7 @@ impl Bridge {
             let mut size = 0;
             let mut success = false;
 
-            let is_uot = matches!(socket, crate::transport::Transport::Uot { .. });
+            let is_uot = socket.kind().is_reliable();
             // UDP: more, shorter retransmit windows over the SAME total budget
             // (6×800ms ≈ the old 4×1200ms), so a lost handshake on a mobile link
             // recovers faster and there are more chances before giving up.
@@ -2131,7 +2127,7 @@ impl Bridge {
             // the flow on the decoys rather than the real handshake that follows.
             // Each carries the key's junk marker, so any decoy that does reach
             // the server is dropped there silently.
-            if self.ttl_desync && !is_uot && self.ttl_desync_count > 0 {
+            if self.ttl_desync && socket.kind().supports_udp_diagnostics() && self.ttl_desync_count > 0 {
                 // Auto-calibrate the decoy TTL to the hop distance to this server,
                 // measured once (cached). The server answers only a valid
                 // handshake, so the sweep is inherently key-gated and needs no
@@ -2194,7 +2190,7 @@ impl Bridge {
                 let sends = if is_uot { 1 } else { 2 };
                 for _ in 0..sends {
                     let frame = next_handshake_frame(&machine, &handshake_frame, &mut handshake_sent);
-                    if send_datagram(&socket, &frame, self.transport_mode == "udp").await.is_ok() {
+                    if socket.send(&frame).await.is_ok() {
                         self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
                     }
                 }
@@ -2225,7 +2221,7 @@ impl Bridge {
                                     tx.send(UiEvent::Log(format!("NAT64 handshake attempt {} lost. Retransmitting...", attempt))).await.ok();
                                 }
                                 let frame = next_handshake_frame(&machine, &handshake_frame, &mut handshake_sent);
-                                if send_datagram(&fallback_socket, &frame, self.transport_mode == "udp").await.is_ok() {
+                                if fallback_socket.send(&frame).await.is_ok() {
                                     self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
                                 }
                                 match timeout(Duration::from_millis(1200), fallback_socket.recv(&mut buf)).await {
@@ -2400,7 +2396,7 @@ impl Bridge {
                 self.pending_resets.extend(collected.resets.into_iter().map(|stream| (index, stream)));
             }
             for frame in frames {
-                if send_datagram(&session.socket, &frame, false).await.is_ok() {
+                if session.socket.send(&frame).await.is_ok() {
                     self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
                 }
             }
@@ -2462,9 +2458,10 @@ impl Bridge {
         port: u16,
         tx: &mpsc::Sender<UiEvent>,
     ) -> Result<crate::transport::Transport> {
-        let mode = self.transport_mode.to_lowercase();
-        // TLS and the upgrade path only exist on the TCP carrier.
-        if mode == "uot" || mode == "tcp" || self.tls || self.ws_path.is_some() {
+        let kind = crate::transport::CarrierKind::from_settings(
+            &self.transport_mode, self.tls, self.ws_path.is_some(),
+        )?;
+        if kind == crate::transport::CarrierKind::Uot {
             // Bound the TCP connect. Without this it inherits the kernel's SYN
             // retry budget, which is tens of seconds (and can reach ~2 minutes).
             // That is exactly what made UoT appear to hang on mobile: callers
@@ -2534,7 +2531,7 @@ impl Bridge {
 
             let connect_addr = std::net::SocketAddr::new(target_ip, port);
             socket.connect(connect_addr).await.with_context(|| format!("failed to connect udp to {}", connect_addr))?;
-            Ok(crate::transport::Transport::Udp(Arc::new(socket)))
+            Ok(crate::transport::Transport::udp(socket))
         }
     }
 }

@@ -50,6 +50,10 @@ class OstpTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
+        if (OstpVpnService.instance?.systemManagesVpn() == true) {
+            openApp()
+            return
+        }
         if (OstpVpnService.isRunning || OstpVpnService.isStarting) {
             // A running foreground service may be sent another command from the background.
             try {
@@ -167,6 +171,7 @@ class OstpTileService : TileService() {
          * only once the server answered, not when the core merely started.
          */
         fun tileView(running: Boolean, starting: Boolean, linkState: Int, hasConfig: Boolean, profile: String?): TileView = when {
+            running && linkState == 3 -> TileView(true, "Traffic blocked")
             running && linkState == 2 -> TileView(true, profile ?: "Connected")
             running || starting -> TileView(true, "Connecting…")
             !hasConfig -> TileView(false, "No profile")

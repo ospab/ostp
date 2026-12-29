@@ -21,6 +21,12 @@ class TileStateTest {
     }
 
     @Test
+    fun aStoppedCoreWithRetainedRoutesShowsBlockedTraffic() {
+        assertEquals(OstpTileService.TileView(true, "Traffic blocked"),
+            view(running = true, starting = false, link = 3))
+    }
+
+    @Test
     fun startingShowsConnecting() {
         assertEquals(OstpTileService.TileView(true, "Connecting…"), view(running = false, starting = true, link = 0))
     }

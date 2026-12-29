@@ -1543,22 +1543,7 @@ async fn handle_udp_packet(
                 let _ = ui_event_tx.send(logs::no_app_payloads(peer_ip, responses.len()));
             }
             for resp in responses {
-                let mut sent_tcp = false;
-                {
-                    let map = tcp_map.read().await;
-                    if let Some(tx) = map.get(&peer_addr) {
-                        queue_to_tcp(tx, resp.clone(), Urgency::Control);
-                        sent_tcp = true;
-                    }
-                }
-                // A send error (an unreachable address, say) must not drop the
-                // payloads this datagram delivered: the core has already
-                // consumed them, nobody would send them again.
-                if !sent_tcp {
-                    if let Err(e) = socket.send_to(&resp, peer_addr).await {
-                        logs::send_failed(peer_addr, &e);
-                    }
-                }
+                transport::send_reply(tcp_map, socket, peer_addr, resp, Urgency::Control).await;
             }
 
             // No per-packet events or log lines here: nothing consumes Rx/Tx,
@@ -1671,21 +1656,7 @@ async fn handle_tick(
 
     let (frames, dropped_sessions) = dispatcher.on_tick();
     for (frame, peer_addr) in frames {
-        let mut sent_tcp = false;
-        {
-            let map = tcp_map.read().await;
-            if let Some(tx) = map.get(&peer_addr) {
-                queue_to_tcp(tx, frame.clone(), Urgency::Control);
-                sent_tcp = true;
-            }
-        }
-        // Not `?`: one unreachable client would skip the other clients' frames
-        // and the cleanup of the dropped sessions below, leaking their streams.
-        if !sent_tcp {
-            if let Err(e) = socket.send_to(&frame, peer_addr).await {
-                logs::send_failed(peer_addr, &e);
-            }
-        }
+        transport::send_reply(tcp_map, socket, peer_addr, frame, Urgency::Control).await;
     }
     // Streams this side gave up on (v6): their targets are closed.
     for (session_id, stream_id) in dispatcher.take_resets() {

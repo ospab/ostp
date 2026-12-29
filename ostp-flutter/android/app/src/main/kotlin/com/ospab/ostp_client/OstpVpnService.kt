@@ -119,35 +119,47 @@ class OstpVpnService : VpnService() {
         createNotificationChannel()
     }
 
+    private var startedBySystem = false
+
+    internal fun systemManagesVpn(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) isAlwaysOn else startedBySystem
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val action = intent?.action
-        if (action == "START") {
-            // A service started with startForegroundService must call startForeground
-            // soon even if it then has nothing to run, or the system kills the app.
-            isStarting = true
-            if (!isRunning) linkState = 0
-            OstpTileService.refresh()
-            startForegroundSafe()
-            val configJson = intent.getStringExtra("configJson")
-            if (configJson == null) {
-                stopVpn()
-                return START_NOT_STICKY
-            }
-            synchronized(OstpVpnService::class.java) {
-                ownedGeneration = ++generation
-                instance = this
-            }
-            startVpn(configJson)
-        } else if (action == "STOP") {
-            stopVpn()
-        } else if (!isRunning) {
-            // A restart by the system after the process died (null intent) or a bind by
-            // always-on VPN: there is no tunnel, and a service idling without one only
-            // pretends to be a VPN. Stop; the user connects from the app.
-            stopSelf()
+        if (action == "STOP") {
+            if (!systemManagesVpn()) stopVpn()
+            return START_NOT_STICKY
         }
-        // Not sticky: after the process is killed the tunnel is gone and is not brought
-        // back behind the user's back.
+        val systemStart = action == SERVICE_INTERFACE || (action == null && systemManagesVpn())
+        if (!systemStart && action != "START") {
+            if (!isRunning) stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (isRunning) return START_NOT_STICKY
+
+        startedBySystem = systemStart
+        isStarting = true
+        linkState = 0
+        OstpTileService.refresh()
+        startForegroundSafe()
+        val configJson = if (systemStart) {
+            getSharedPreferences("OstpPrefs", MODE_PRIVATE)
+                .getString("latest_config_json", null)
+                ?.takeIf { OstpTileService.usableConfig(it) }
+        } else {
+            intent?.getStringExtra("configJson")
+        }
+        if (configJson == null) {
+            Log.w("OstpVpnService", "No saved VPN profile for service start")
+            stopVpn()
+            return START_NOT_STICKY
+        }
+        synchronized(OstpVpnService::class.java) {
+            ownedGeneration = ++generation
+            instance = this
+        }
+        startVpn(configJson)
+        // Android owns restart policy for Always-on VPN.
         return START_NOT_STICKY
     }
 
@@ -218,7 +230,11 @@ class OstpVpnService : VpnService() {
                 ?.apply { addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP) },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val state = if (connecting) "Connecting…" else "Connected"
+        val state = when {
+            linkState == 3 -> "Traffic blocked"
+            connecting -> "Connecting…"
+            else -> "Connected"
+        }
         val title = profileName ?: "OSTP"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -235,7 +251,11 @@ class OstpVpnService : VpnService() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openIntent)
-            .addAction(0, if (connecting) "Cancel" else "Disconnect", stopIntent)
+            .apply {
+                if (!systemManagesVpn()) {
+                    addAction(0, if (linkState == 3 || !connecting) "Disconnect" else "Cancel", stopIntent)
+                }
+            }
             .build()
     }
 
@@ -533,10 +553,10 @@ class OstpVpnService : VpnService() {
                 Log.e("OstpVpnService", "Failed to clear O_CLOEXEC", e)
             }
 
+            localProxyAddr = localProxy
             val success = OstpClientSdk.startClient(configJson, fd, "", localProxy)
             if (success) {
                 Log.i("OstpVpnService", "OSTP Rust Core started successfully")
-                localProxyAddr = localProxy
                 isRunning = true
                 isStarting = false
                 // The core is up, the server has not answered yet: "Connecting…"
@@ -547,7 +567,7 @@ class OstpVpnService : VpnService() {
                 startWatcher()
             } else {
                 Log.e("OstpVpnService", "Failed to start OSTP Rust Core")
-                stopVpn()
+                blockAfterFailure()
             }
 
         } catch (e: Throwable) {
@@ -555,15 +575,27 @@ class OstpVpnService : VpnService() {
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 android.widget.Toast.makeText(applicationContext, "Could not start the VPN: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
             }
-            stopVpn()
+            if (vpnInterface != null) blockAfterFailure() else stopVpn()
         }
+    }
+
+    private fun blockAfterFailure() {
+        // Keep the routes installed. Without a live reader, the VPN interface
+        // drops traffic for covered apps. Android lockdown covers process death.
+        stopWatcher()
+        unregisterNetworkCallback()
+        releaseWakeLock()
+        isRunning = true
+        isStarting = false
+        linkState = 3
+        updateNotification(connected = false)
     }
 
     /**
      * Follows the core's connection_state once a second: the notification and
      * the tile say "Connected" only when the server answered, and a core that
-     * stopped on its own (the server closed the session, the key expired) ends
-     * the tunnel instead of leaving a VPN that carries nothing.
+     * stopped on its own (the server closed the session, the key expired) stops
+     * forwarding while retaining the VPN routes.
      */
     private fun startWatcher() {
         stopWatcher()
@@ -576,10 +608,10 @@ class OstpVpnService : VpnService() {
         ex.scheduleWithFixedDelay({
             val state = try {
                 org.json.JSONObject(OstpClientSdk.getMetrics()).optInt("connection_state", 0)
-            } catch (e: Throwable) {
-                -1
+            } catch (_: Throwable) {
+                0
             }
-            if (state >= 0) mainHandler.post { onCoreState(ex, state) }
+            mainHandler.post { onCoreState(ex, state) }
             // A room joined or left: the interface carries its address.
             if (state == 2) {
                 val want = roomAddressOfCore()
@@ -616,11 +648,9 @@ class OstpVpnService : VpnService() {
             updateNotification(connected = shown == 2)
         }
         if (state == 0 && coreGone(coreEverUp, now - zeroSince, now - watchStartedAt)) {
-            Log.w("OstpVpnService", "The core reports no connection; ending the tunnel")
-            try {
-                OstpClientSdk.addLog("The connection ended, so the VPN was turned off")
-            } catch (_: Throwable) {}
-            stopVpn()
+            Log.w("OstpVpnService", "The core stopped; keeping the VPN interface to block traffic")
+            runCatching { OstpClientSdk.addLog("The VPN core stopped. Traffic for apps using the VPN stays blocked.") }
+            blockAfterFailure()
         }
     }
 

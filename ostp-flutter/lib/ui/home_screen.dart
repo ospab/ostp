@@ -49,8 +49,6 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
   bool _starting = false;
   // The core reported connecting/connected at least once since the tunnel
   // started: a later "not connected" is then a real failure, not start-up.
-  bool _coreActive = false;
-  DateTime _startedAt = DateTime.now();
   // A stop is being carried out; taps and polls wait for it.
   bool _stopping = false;
   // One poll at a time: a slow platform call must not pile up behind the 1 s timer.
@@ -205,7 +203,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
       if (isRunning == true && mounted) {
         // The service is up, but whether the handshake finished is for the
         // poll to say (connection_state), not for us to assume.
-        _setConnecting(resumed: true);
+        _setConnecting();
       }
     } catch (e) {
       debugPrint("Failed to check initial state: $e");
@@ -427,10 +425,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
           }
         }
 
-        if (started) {
-          // Stays "Connecting" until the core reports the handshake done.
-          _startedAt = DateTime.now();
-        } else {
+        if (!started) {
           _setDisconnected();
           _snack('The VPN service did not start. See Logs for the reason.');
         }
@@ -482,24 +477,24 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
     _epoch++;
     try {
       await _call('stopTunnel');
+    } on PlatformException catch (e) {
+      _snack(e.message ?? 'Could not stop the VPN.');
+      return;
     } catch (e) {
       debugPrint("Stop error: $e");
+      return;
     } finally {
       _stopping = false;
     }
     _setDisconnected();
   }
 
-  void _setConnecting({bool resumed = false}) {
+  void _setConnecting() {
     if (!mounted) return;
     setState(() {
       _state = ConnectionStateEnum.connecting;
     });
     _uptimeTimer?.cancel();
-    // A service found already running has an unknown start time, so the
-    // start-up grace period for a silent core does not apply to it.
-    _coreActive = resumed;
-    _startedAt = DateTime.now();
     _pulseController.repeat(reverse: true);
     _spinController.repeat();
   }
@@ -536,7 +531,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
       if (isRunning == true && _state == ConnectionStateEnum.disconnected) {
         // A tunnel found running (the app was reopened): it was started with the selection.
         sessionSubscriptionId ??= _subOf(_activeProfile);
-        _setConnecting(resumed: true);
+        _setConnecting();
       } else if (isRunning == false && _state != ConnectionStateEnum.disconnected) {
         // Not a stop from this screen (that sets the state itself): the service
         // ended on its own, another VPN app took over, or the system stopped it.
@@ -561,25 +556,18 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
       // Set when the server closed the session on purpose; empty otherwise.
       final stopReason = parsed['stop_reason'];
 
-      if (connState != 0) _coreActive = true;
-
-      // Zero right after start is normal; the core gets 20 s to report anything.
-      final grace = DateTime.now().difference(_startedAt) < const Duration(seconds: 20);
-      if (connState == 0 && (_coreActive || !grace)) {
-        _stopping = true;
-        _epoch++;
-        try {
-          await _call('stopTunnel');
-        } catch (e) {
-          debugPrint("Failed to stop background tunnel: $e");
-        } finally {
-          _stopping = false;
+      if (connState == 3) {
+        if (_state != ConnectionStateEnum.blocked) {
+          _uptimeTimer?.cancel();
+          _pulseController.stop();
+          _spinController.stop();
+          setState(() => _state = ConnectionStateEnum.blocked);
+          final expiredSub = isKeyExpiredReason(stopReason) ? sessionSubscriptionId : null;
+          if (expiredSub != null) SubscriptionStore(widget.prefs).markKeyExpired(expiredSub);
+          if (stopReason is String && stopReason.isNotEmpty) {
+            _snack(stoppedMessage(stopReason), duration: stoppedMessageDuration(stopReason));
+          }
         }
-        // A key past its date: its subscription shows "expired" until the server says otherwise.
-        final expiredSub = isKeyExpiredReason(stopReason) ? sessionSubscriptionId : null;
-        _setDisconnected();
-        if (expiredSub != null) SubscriptionStore(widget.prefs).markKeyExpired(expiredSub);
-        _snack(stoppedMessage(stopReason), duration: stoppedMessageDuration(stopReason));
         return;
       }
       if (connState == 2) _serverInfoTick();
@@ -588,7 +576,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
         _setConnected();
       } else if (connState == 1 && _state == ConnectionStateEnum.connected) {
         // The link dropped and the core is bringing it back: do not keep showing "Connected".
-        _setConnecting(resumed: true);
+        _setConnecting();
       }
 
       setState(() {
@@ -869,7 +857,8 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
 
         Text(
           _state == ConnectionStateEnum.disconnected ? 'Disconnected' :
-          _state == ConnectionStateEnum.connecting ? 'Connecting…' : 'Connected',
+          _state == ConnectionStateEnum.connecting ? 'Connecting…' :
+          _state == ConnectionStateEnum.blocked ? 'VPN traffic blocked' : 'Connected',
           style: TextStyle(
             fontSize: 26,
             fontWeight: FontWeight.w700,
@@ -880,7 +869,8 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
         Text(
           _state == ConnectionStateEnum.connected
               ? _formatTime(_uptimeSecs)
-              : _state == ConnectionStateEnum.connecting ? 'Tap to cancel' : 'Tap to connect',
+              : _state == ConnectionStateEnum.connecting ? 'Tap to cancel' :
+                _state == ConnectionStateEnum.blocked ? 'Tap to disconnect' : 'Tap to connect',
           style: const TextStyle(
             fontSize: 16,
             color: Colors.white54,

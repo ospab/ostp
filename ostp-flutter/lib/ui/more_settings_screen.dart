@@ -89,6 +89,18 @@ class _MoreSettingsScreenState extends State<MoreSettingsScreen> {
     }
   }
 
+  Future<void> _openVpnSettings() async {
+    const channel = MethodChannel('com.ospab.ostp/vpn');
+    try {
+      await channel.invokeMethod<void>('openVpnSettings');
+    } on PlatformException {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Open Android Settings and search for VPN.'),
+      ));
+    }
+  }
+
   static const _sectionStyle = TextStyle(color: Colors.white54, fontSize: 13, fontWeight: FontWeight.bold, letterSpacing: 1.0);
 
   BoxDecoration get _card => BoxDecoration(
@@ -249,6 +261,15 @@ class _MoreSettingsScreenState extends State<MoreSettingsScreen> {
             ]),
           ),
           const SizedBox(height: 28),
+
+          _navTile(
+            Icons.shield_outlined,
+            'Start VPN with Android',
+            'Connect once, then enable Always-on VPN for OSTP. '
+                'Block connections without VPN also blocks apps excluded from the tunnel.',
+            _openVpnSettings,
+          ),
+          const SizedBox(height: 20),
 
           const Text('APPLICATION', style: _sectionStyle),
           const SizedBox(height: 16),

@@ -1,2 +1,2 @@
-enum ConnectionStateEnum { disconnected, connecting, connected }
+enum ConnectionStateEnum { disconnected, connecting, connected, blocked }
 

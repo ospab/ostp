@@ -428,20 +428,21 @@ pub async fn create(opts: OstpTunOptions) -> Result<OstpTunInterface> {
     })
     .await
     .unwrap_or((false, false, 0, 1));
+    if blocked != total {
+        return Err(anyhow!(
+            "Windows installed only {blocked}/{total} DNS/IPv6 firewall rules. TUN startup stopped."
+        ));
+    }
     if !dns4 {
-        tracing::error!("Could not set the resolver {dns_v4} on ostp_tun.");
+        return Err(anyhow!("Could not configure the tunnel DNS resolver {dns_v4}. TUN startup stopped."));
     }
     if !metric4 {
         tracing::warn!("Could not lower the metric of ostp_tun; Windows may prefer other adapters' resolvers.");
     }
-    if blocked == total {
-        tracing::info!(
-            "DNS outside the tunnel is blocked (resolver {dns_v4}){}.",
-            if ipv6_captured { "" } else { "; IPv6 outside the tunnel is blocked too (it is not carried)" }
-        );
-    } else {
-        tracing::error!("Only {blocked} of {total} firewall rules against DNS/IPv6 leaks were added: queries may leave outside the tunnel.");
-    }
+    tracing::info!(
+        "DNS outside the tunnel is blocked (resolver {dns_v4}){}.",
+        if ipv6_captured { "" } else { "; IPv6 outside the tunnel is blocked too (it is not carried)" }
+    );
 
     Ok(OstpTunInterface {
         device: dev,

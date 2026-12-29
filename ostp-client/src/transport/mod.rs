@@ -188,59 +188,115 @@ where
     });
 
     (
-        Transport::Uot { tx: tx_out, rx: Arc::new(Mutex::new(rx_in)) },
+        Transport(CarrierSocket::Uot(UotSocket { tx: tx_out, rx: Arc::new(Mutex::new(rx_in)) })),
         foreign_rx,
     )
 }
 
+/// Transport selection independent of the protocol state machine.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CarrierKind {
+    Udp,
+    Uot,
+}
+
+impl CarrierKind {
+    pub fn from_config(config: &crate::config::TransportConfig) -> anyhow::Result<Self> {
+        Self::from_settings(&config.mode, config.tls, config.ws_path.is_some())
+    }
+
+    pub(crate) fn from_settings(mode: &str, tls: bool, upgrade: bool) -> anyhow::Result<Self> {
+        match mode.to_ascii_lowercase().as_str() {
+            "udp" if tls || upgrade => Ok(Self::Uot), // legacy settings
+            "udp" => Ok(Self::Udp),
+            "uot" | "tcp" | "http" => Ok(Self::Uot),
+            _ => anyhow::bail!("unsupported carrier in config: expected udp or uot"),
+        }
+    }
+
+    pub fn is_reliable(self) -> bool {
+        self == Self::Uot
+    }
+
+    pub fn supports_udp_diagnostics(self) -> bool {
+        self == Self::Udp
+    }
+}
+
+/// A carrier exchanges complete OSTP datagrams with the bridge. UoT adds
+/// stream framing internally and never truncates an oversized message.
 #[derive(Clone)]
-pub enum Transport {
+pub struct Transport(CarrierSocket);
+
+#[derive(Clone)]
+enum CarrierSocket {
     Udp(Arc<UdpSocket>),
-    Uot {
-        tx: tokio::sync::mpsc::Sender<Bytes>,
-        rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<Bytes>>>,
+    Uot(UotSocket),
+}
+
+#[derive(Clone)]
+struct UotSocket {
+    tx: mpsc::Sender<Bytes>,
+    rx: Arc<Mutex<mpsc::Receiver<Bytes>>>,
+}
+
+impl UotSocket {
+    async fn send(&self, frame: &Bytes) -> std::io::Result<usize> {
+        if frame.len() > u16::MAX as usize {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "UoT frame exceeds its length field"));
+        }
+        self.tx.send(frame.clone()).await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "uot closed"))?;
+        Ok(frame.len())
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let frame = self.rx.lock().await.recv().await
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "uot closed"))?;
+        let dst = buf.get_mut(..frame.len())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "UoT frame exceeds the receive buffer"))?;
+        dst.copy_from_slice(&frame);
+        Ok(dst.len())
     }
 }
 
 impl Transport {
+    pub fn udp(socket: UdpSocket) -> Self {
+        Self(CarrierSocket::Udp(Arc::new(socket)))
+    }
+
+    pub fn kind(&self) -> CarrierKind {
+        match &self.0 {
+            CarrierSocket::Udp(_) => CarrierKind::Udp,
+            CarrierSocket::Uot(_) => CarrierKind::Uot,
+        }
+    }
+
     pub async fn send(&self, frame: &Bytes) -> std::io::Result<usize> {
-        match self {
-            Self::Udp(sock) => sock.send(frame).await,
-            Self::Uot { tx, .. } => {
-                tx.send(frame.clone()).await.map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "uot closed"))?;
-                Ok(frame.len())
-            }
+        match &self.0 {
+            CarrierSocket::Udp(sock) => sock.send(frame).await,
+            CarrierSocket::Uot(sock) => sock.send(frame).await,
         }
     }
 
     pub async fn send_to(&self, frame: &Bytes, target: std::net::SocketAddr) -> std::io::Result<usize> {
-        match self {
-            Self::Udp(sock) => sock.send_to(frame, target).await,
-            Self::Uot { .. } => self.send(frame).await,
+        match &self.0 {
+            CarrierSocket::Udp(sock) => sock.send_to(frame, target).await,
+            CarrierSocket::Uot(sock) => sock.send(frame).await,
         }
     }
 
     pub async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
-        match self {
-            Self::Udp(sock) => sock.recv(buf).await,
-            Self::Uot { rx, .. } => {
-                let mut rx = rx.lock().await;
-                match rx.recv().await {
-                    Some(bytes) => {
-                        let len = bytes.len().min(buf.len());
-                        buf[..len].copy_from_slice(&bytes[..len]);
-                        Ok(len)
-                    }
-                    None => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "uot closed")),
-                }
-            }
+        match &self.0 {
+            CarrierSocket::Udp(sock) => sock.recv(buf).await,
+            CarrierSocket::Uot(sock) => sock.recv(buf).await,
         }
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
-        match self {
-            Self::Udp(sock) => sock.local_addr(),
-            Self::Uot { .. } => Ok("0.0.0.0:0".parse().unwrap()),
+        match &self.0 {
+            CarrierSocket::Udp(sock) => sock.local_addr(),
+            CarrierSocket::Uot(_) => Ok(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
         }
     }
 
@@ -255,7 +311,7 @@ impl Transport {
     /// traffic too — proper TCP desync needs injected packets (a driver), which
     /// this deliberately does not attempt. No-op there.
     pub async fn send_ttl_decoys(&self, decoys: &[Bytes], ttl: u8) {
-        let Self::Udp(sock) = self else { return };
+        let CarrierSocket::Udp(sock) = &self.0 else { return };
         if decoys.is_empty() {
             return;
         }
@@ -276,6 +332,30 @@ mod tests {
     use std::sync::Arc;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn carrier_selection_preserves_legacy_aliases_and_rejects_unknown_modes() {
+        use CarrierKind::{Udp, Uot};
+        assert_eq!(CarrierKind::from_settings("udp", false, false).unwrap(), Udp);
+        for alias in ["uot", "tcp", "http"] {
+            assert_eq!(CarrierKind::from_settings(alias, false, false).unwrap(), Uot);
+        }
+        assert_eq!(CarrierKind::from_settings("udp", true, false).unwrap(), Uot);
+        assert!(CarrierKind::from_settings("ws", true, true).is_err());
+    }
+
+    #[tokio::test]
+    async fn uot_rejects_a_frame_it_cannot_deliver_whole() {
+        let (tx, mut outgoing) = mpsc::channel(1);
+        let (incoming, rx) = mpsc::channel(1);
+        let socket = UotSocket { tx, rx: Arc::new(Mutex::new(rx)) };
+        assert!(socket.send(&Bytes::from(vec![0; u16::MAX as usize + 1])).await.is_err());
+        assert!(matches!(outgoing.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        incoming.send(Bytes::from_static(b"frame")).await.unwrap();
+        let mut buf = [0; 4];
+        assert_eq!(socket.recv(&mut buf).await.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(buf, [0; 4]);
+    }
 
     fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
