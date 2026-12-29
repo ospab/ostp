@@ -1557,6 +1557,20 @@ impl Bridge {
                 if attempt == 0 && self.transport_mode == "udp" {
                     tx.send(UiEvent::Log(udp_failure_diagnosis(&self.server_addr).await)).await.ok();
                 }
+                #[cfg(windows)]
+                if !self.established_once && since.elapsed() < crate::runner::WINDOWS_NETWORK_WAIT
+                    && crate::runner::windows_network_not_ready(&err)
+                {
+                    if attempt == 0 {
+                        let _ = tx.send(UiEvent::Log("Waiting for the Windows network to become ready".into())).await;
+                    }
+                    self.link = Link::Down {
+                        since, attempt: attempt + 1,
+                        next_try: Instant::now() + Duration::from_secs(1),
+                        handshake_next: true,
+                    };
+                    return true;
+                }
                 // A first connection that fails is most often a wrong key,
                 // address or transport: retrying would not fix it, so stop and
                 // let the user decide. Only a link that once worked is retried.
@@ -2072,12 +2086,17 @@ impl Bridge {
                         match self.try_connect_transport(std::net::IpAddr::V6(nat64_ipv6), port, tx).await {
                             Ok(sock) => sock,
                             Err(fallback_err) => {
+                                #[cfg(windows)]
+                                if crate::runner::windows_network_not_ready(&e) {
+                                    last_err = e.context(format!("Connection to {target_addr} failed"));
+                                    continue;
+                                }
                                 last_err = anyhow::anyhow!("Direct IPv4 failed: {}. NAT64 fallback failed: {}", e, fallback_err);
                                 continue;
                             }
                         }
                     } else {
-                        last_err = anyhow::anyhow!("Connection to {} failed: {}", target_addr, e);
+                        last_err = e.context(format!("Connection to {target_addr} failed"));
                         continue;
                     }
                 }
@@ -2190,8 +2209,19 @@ impl Bridge {
                 let sends = if is_uot { 1 } else { 2 };
                 for _ in 0..sends {
                     let frame = next_handshake_frame(&machine, &handshake_frame, &mut handshake_sent);
-                    if socket.send(&frame).await.is_ok() {
-                        self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed);
+                    match socket.send(&frame).await {
+                        Ok(_) => { self.metrics.bytes_sent.fetch_add(frame.len() as u64, Ordering::Relaxed); }
+                        Err(error) => {
+                            #[cfg(windows)]
+                            {
+                                let error = anyhow::Error::from(error);
+                                if crate::runner::windows_network_not_ready(&error) {
+                                    return Err(error);
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            let _ = error;
+                        }
                     }
                 }
 

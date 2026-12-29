@@ -12,6 +12,7 @@ void main() {
     final calls = <String>[];
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'getBootAutostart') return false;
       calls.add(call.method);
       throw PlatformException(code: 'NO_EMAIL_APP');
     });

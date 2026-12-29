@@ -140,6 +140,16 @@ class MainActivity : FlutterActivity() {
                     try { finishActivity(VPN_REQUEST_CODE) } catch (_: Throwable) {}
                     result.success(true)
                 }
+                "getBootAutostart" -> result.success(VpnBootReceiver.enabled(this))
+                "setBootAutostart" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    if (enabled && VpnService.prepare(this) != null) {
+                        result.error("VPN_CONSENT", "Connect once before enabling startup at boot.", null)
+                    } else {
+                        VpnBootReceiver.setEnabled(this, enabled)
+                        result.success(null)
+                    }
+                }
                 "openVpnSettings" -> {
                     try {
                         startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))

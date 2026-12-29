@@ -120,6 +120,7 @@ class OstpVpnService : VpnService() {
     }
 
     private var startedBySystem = false
+    private var bootWait: Runnable? = null
 
     internal fun systemManagesVpn(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) isAlwaysOn else startedBySystem
@@ -131,18 +132,21 @@ class OstpVpnService : VpnService() {
             return START_NOT_STICKY
         }
         val systemStart = action == SERVICE_INTERFACE || (action == null && systemManagesVpn())
-        if (!systemStart && action != "START") {
+        val bootStart = action == VpnBootReceiver.ACTION_BOOT_START
+        if (!systemStart && !bootStart && action != "START") {
             if (!isRunning) stopSelf(startId)
             return START_NOT_STICKY
         }
         if (isRunning) return START_NOT_STICKY
 
+        bootWait?.let(mainHandler::removeCallbacks)
+        bootWait = null
         startedBySystem = systemStart
         isStarting = true
         linkState = 0
         OstpTileService.refresh()
         startForegroundSafe()
-        val configJson = if (systemStart) {
+        val configJson = if (systemStart || bootStart) {
             getSharedPreferences("OstpPrefs", MODE_PRIVATE)
                 .getString("latest_config_json", null)
                 ?.takeIf { OstpTileService.usableConfig(it) }
@@ -158,9 +162,40 @@ class OstpVpnService : VpnService() {
             ownedGeneration = ++generation
             instance = this
         }
-        startVpn(configJson)
+        if (bootStart) {
+            waitForBootNetwork(configJson)
+        } else {
+            startVpn(configJson)
+        }
         // Android owns restart policy for Always-on VPN.
         return START_NOT_STICKY
+    }
+
+    private fun waitForBootNetwork(configJson: String) {
+        val connectivity = getSystemService(android.net.ConnectivityManager::class.java)
+        val wait = object : Runnable {
+            override fun run() {
+                if (bootWait !== this) return
+                if (!VpnBootReceiver.enabled(this@OstpVpnService) || prepare(this@OstpVpnService) != null) {
+                    bootWait = null
+                    stopVpn()
+                    return
+                }
+                val ready = connectivity?.activeNetwork?.let {
+                    connectivity.getNetworkCapabilities(it)
+                        ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                } == true
+                if (!ready) {
+                    mainHandler.postDelayed(this, 1_000L)
+                    return
+                }
+                bootWait = null
+                startVpn(configJson)
+            }
+        }
+        bootWait = wait
+        updateNotification(connected = false)
+        mainHandler.post(wait)
     }
 
     /**
@@ -231,6 +266,7 @@ class OstpVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val state = when {
+            bootWait != null -> "Waiting for a network…"
             linkState == 3 -> "Traffic blocked"
             connecting -> "Connecting…"
             else -> "Connected"
@@ -655,6 +691,8 @@ class OstpVpnService : VpnService() {
     }
 
     private fun stopVpn() {
+        bootWait?.let(mainHandler::removeCallbacks)
+        bootWait = null
         configJsonInUse = null
         roomOnInterface = null
         isRunning = false

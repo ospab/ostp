@@ -224,7 +224,9 @@ pub async fn create(opts: OstpTunOptions) -> Result<OstpTunInterface> {
     remove_guard_rules();
 
     let (phys_gw, phys_if) = windows_route::sys::get_default_ipv4_route()
-        .ok_or_else(|| anyhow!("Cannot find physical default IPv4 route"))?;
+        .ok_or_else(|| std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable, "Cannot find physical default IPv4 route",
+        ))?;
 
     let mut bypass_v4: Vec<(std::net::Ipv4Addr, u8)> = Vec::new();
     if let std::net::IpAddr::V4(v4) = opts.server_ip {

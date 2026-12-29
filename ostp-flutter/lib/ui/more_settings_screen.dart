@@ -31,6 +31,9 @@ class _MoreSettingsScreenState extends State<MoreSettingsScreen> {
   late bool _sendHwid;
   late bool _viaTunnel;
   bool _isCheckingUpdates = false;
+  bool? _bootAutostart;
+  bool _savingBootAutostart = false;
+  static const _vpnChannel = MethodChannel('com.ospab.ostp/vpn');
 
   @override
   void initState() {
@@ -44,6 +47,7 @@ class _MoreSettingsScreenState extends State<MoreSettingsScreen> {
     _autoUpdateCheck = p.getBool(updates.autoUpdateCheckKey) ?? true;
     _sendHwid = p.getBool(sendHwidKey) ?? false;
     _viaTunnel = appViaTunnel(p);
+    _loadBootAutostart();
   }
 
   @override
@@ -86,6 +90,32 @@ class _MoreSettingsScreenState extends State<MoreSettingsScreen> {
           ? 'No email app found. You can write to feedback@ospab.org with the subject OSTP-FEEDBACK.'
           : 'Could not open the feedback draft.';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  Future<void> _loadBootAutostart() async {
+    try {
+      final enabled = await _vpnChannel.invokeMethod<bool>('getBootAutostart');
+      if (mounted) setState(() => _bootAutostart = enabled ?? false);
+    } on PlatformException {
+      // Leave the control unavailable if Android cannot report its state.
+    } on MissingPluginException {
+      // The control is Android-only.
+    }
+  }
+
+  Future<void> _setBootAutostart(bool enabled) async {
+    setState(() => _savingBootAutostart = true);
+    try {
+      await _vpnChannel.invokeMethod<void>('setBootAutostart', {'enabled': enabled});
+      if (mounted) setState(() => _bootAutostart = enabled);
+    } on PlatformException catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(error.message ?? 'Could not change startup at boot.'),
+      ));
+    } finally {
+      if (mounted) setState(() => _savingBootAutostart = false);
     }
   }
 
@@ -262,11 +292,17 @@ class _MoreSettingsScreenState extends State<MoreSettingsScreen> {
           ),
           const SizedBox(height: 28),
 
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Start VPN at boot'),
+            subtitle: const Text('Connect the saved profile after startup and the first unlock.'),
+            value: _bootAutostart ?? false,
+            onChanged: _bootAutostart == null || _savingBootAutostart ? null : _setBootAutostart,
+          ),
           _navTile(
             Icons.shield_outlined,
-            'Start VPN with Android',
-            'Connect once, then enable Always-on VPN for OSTP. '
-                'Block connections without VPN also blocks apps excluded from the tunnel.',
+            'Android VPN protection',
+            'System settings for Always-on VPN and blocking connections without VPN.',
             _openVpnSettings,
           ),
           const SizedBox(height: 20),

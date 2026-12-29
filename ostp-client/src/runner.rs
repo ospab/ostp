@@ -196,6 +196,78 @@ pub async fn run_client_core(
     run_client_core_with_logs(config, metrics, shutdown_rx_ext, config_rx, None).await
 }
 
+#[cfg(windows)]
+pub(crate) const WINDOWS_NETWORK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(windows)]
+pub(crate) fn windows_network_not_ready(error: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(io.kind(), ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::NetworkDown)
+                || matches!(io.raw_os_error(), Some(10050 | 10051 | 10064 | 10065 | 11002))
+        })
+    })
+}
+
+/// Wait for route installation and transient DNS failures when started at
+/// sign-in. A healthy link incurs no fixed startup delay.
+#[cfg(windows)]
+async fn windows_startup_addresses(
+    config: &crate::config::ClientConfig,
+    stop: &mut watch::Receiver<bool>,
+    metrics: &BridgeMetrics,
+    logs: Option<&mpsc::Sender<String>>,
+) -> Result<Option<Vec<std::net::SocketAddr>>> {
+    use portable_atomic::Ordering;
+    use std::time::Duration;
+    let deadline = tokio::time::Instant::now() + WINDOWS_NETWORK_WAIT;
+    let mut announced = false;
+    let server = &config.ostp.server_addr;
+    loop {
+        if *stop.borrow() {
+            return Ok(None);
+        }
+        let until = (tokio::time::Instant::now() + Duration::from_secs(4)).min(deadline);
+        let attempt = async {
+            if config.mode == "tun"
+                && ostp_tun::windows::windows_route::sys::get_default_ipv4_route().is_none()
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable).into());
+            }
+            let addresses: Vec<_> = tokio::net::lookup_host(server).await?.collect();
+            anyhow::ensure!(!addresses.is_empty(), "No VPN server address resolved");
+            Ok::<_, anyhow::Error>(addresses)
+        };
+        let result = tokio::select! {
+            result = tokio::time::timeout_at(until, attempt) => result,
+            _ = stop.wait_for(|requested| *requested) => return Ok(None),
+        };
+        match result {
+            Ok(Ok(addresses)) => return Ok(Some(addresses)),
+            Ok(Err(error)) if !windows_network_not_ready(&error) => return Err(error),
+            _ => {}
+        }
+        if !announced {
+            let message = "Waiting for a Wi-Fi or Ethernet route to the VPN server";
+            tracing::info!("{message}");
+            if let Some(tx) = logs {
+                let _ = tx.try_send(message.to_owned());
+            }
+            println!("[ostp] {message}");
+            announced = true;
+        }
+        metrics.connection_state.store(1, Ordering::Relaxed);
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("Windows network did not become ready within {} seconds", WINDOWS_NETWORK_WAIT.as_secs());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until((tokio::time::Instant::now() + Duration::from_secs(1)).min(deadline)) => {}
+            _ = stop.wait_for(|requested| *requested) => return Ok(None),
+        }
+    }
+}
+
 /// Run the core with an optional bounded subscriber for GUI diagnostics.
 pub async fn run_client_core_with_logs(
     config: crate::config::ClientConfig,
@@ -215,7 +287,9 @@ pub async fn run_client_core_with_logs(
     #[cfg(windows)]
     let (config, config_rx, policy) = if config.mode == "tun" && config.kill_switch {
         let mut pinned = config;
-        let mut addresses: Vec<_> = tokio::net::lookup_host(&pinned.ostp.server_addr).await?.collect();
+        let Some(mut addresses) = windows_startup_addresses(
+            &pinned, &mut shutdown_rx_ext, &metrics, logs.as_ref(),
+        ).await? else { return Ok(()) };
         addresses.sort_by_key(|a| a.is_ipv6());
         let target = addresses.first().ok_or_else(|| anyhow::anyhow!("No VPN server address"))?;
         if pinned.transport.tls_sni.is_none() {
@@ -241,6 +315,8 @@ pub async fn run_client_core_with_logs(
     // of inheriting a long delay from a previous flaky stretch.
     const STABLE_UPTIME: std::time::Duration = std::time::Duration::from_secs(60);
     let mut backoff_idx = 0usize;
+    #[cfg(windows)]
+    let startup_deadline = std::time::Instant::now() + WINDOWS_NETWORK_WAIT;
 
     loop {
         if *shutdown_rx_ext.borrow() {
@@ -261,8 +337,16 @@ pub async fn run_client_core_with_logs(
         }
         match result {
             Ok(()) => {}
-            // Never retry a start that failed: the user fixes the cause and starts again.
-            // Nor a session the server closed: the user chooses.
+            #[cfg(windows)]
+            Err(RunError::Startup(e)) if std::time::Instant::now() < startup_deadline
+                && windows_network_not_ready(&e) =>
+            {
+                tracing::info!("Network route disappeared during startup, retrying: {e}");
+                if let Some(tx) = &logs {
+                    let _ = tx.try_send("Waiting for the Windows network to return".into());
+                }
+            }
+            // Permanent startup errors and a session closed by the server need user action.
             Err(RunError::Startup(e) | RunError::Closed(e)) => {
                 #[cfg(windows)]
                 if policy.is_some() {
@@ -366,6 +450,11 @@ async fn run_client_once(
     // Resolve the server IP before we override system routing and DNS.
     // This prevents DNS deadlock if the VPN disconnects and tries to reconnect,
     // and also ensures we add the direct route to the exact IP the bridge connects to.
+    #[cfg(windows)]
+    let Some(mut resolved_addrs) = windows_startup_addresses(
+        &config, &mut shutdown_rx_ext, &metrics, logs.as_ref(),
+    ).await.map_err(RunError::Startup)? else { return Ok(()) };
+    #[cfg(not(windows))]
     #[allow(unused_mut)]
     let mut resolved_addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&config.ostp.server_addr)
         .await
@@ -653,4 +742,16 @@ mod server_name_tests {
 #[cfg(windows)]
 pub fn release_emergency_block() -> Result<()> {
     ostp_tun::windows::kill::recover()
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn distinguishes_network_startup_errors_from_permanent_errors() {
+    for code in [10050, 10051, 10065, 11002] {
+        let error = anyhow::Error::new(std::io::Error::from_raw_os_error(code)).context("connect");
+        assert!(windows_network_not_ready(&error));
+    }
+    for code in [10013, 10061, 11001] {
+        assert!(!windows_network_not_ready(&std::io::Error::from_raw_os_error(code).into()));
+    }
 }
