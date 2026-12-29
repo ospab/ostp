@@ -1,12 +1,12 @@
 # Integrating a carrier
 
-This guide describes a proposed internal interface. The available carriers in this version are UDP and UoT. UoT can run over TCP, with optional TLS and HTTP upgrade. The upgrade in existing UoT links is followed by UoT framing. A WebSocket carrier would use WebSocket framing throughout the connection.
+The first adapter boundary is implemented for UDP and UoT. The contract below also describes the remaining work before a third carrier is added. UoT can run over TCP, with optional TLS and HTTP upgrade. The upgrade in existing UoT links is followed by UoT framing. A WebSocket carrier would use WebSocket framing throughout the connection.
 
 ## Where the boundary goes
 
 The OSTP core hands the carrier a complete OSTP datagram. The carrier delivers its bytes unchanged and preserves message boundaries. A stream adapter uses bounded length framing. A message adapter maps a datagram to a message. The carrier owns its external connection, writes, reads, timeouts and framing. The existing OSTP core still owns authentication, sessions, routing, rooms and protocol state.
 
-On the client the seam is [transport/mod.rs](../../../ostp-client/src/transport/mod.rs). The bridge currently decides reliability, retry timing and which packets get UDP-specific handling in [bridge.rs](../../../ostp-client/src/bridge.rs). On the server [transport/](../../../ostp-server/src/transport/) feeds the dispatcher, with stream replies tracked in `tcp_map`. Treat that map and its address keys as current implementation details.
+On the client the seam is [transport/mod.rs](../../../ostp-client/src/transport/mod.rs). The bridge uses the carrier capabilities for reliability and UDP-specific handling. Connection retry timing is still in [bridge.rs](../../../ostp-client/src/bridge.rs). On the server [transport/](../../../ostp-server/src/transport/) feeds the dispatcher, and sends replies through a shared function. The function still resolves the path through `tcp_map` and an address. Typed path identities remain a separate change.
 
 ## Contract for an adapter
 
@@ -30,6 +30,6 @@ On the client the seam is [transport/mod.rs](../../../ostp-client/src/transport/
 
 ## First implementation
 
-Extract carrier capabilities and connection lifecycle from the existing UDP and UoT branches before adding a new dependency. Then move server ingress and replies behind a typed path interface and test both existing carriers against it. WebSocket is a practical third adapter if a standard HTTP reverse proxy is the goal. It exercises message-oriented delivery over a reliable connection and lets us verify the abstraction without changing OSTP framing inside the messages.
+Before adding a dependency, move server ingress and replies from address-based lookup to a typed path interface and test both existing carriers against it. WebSocket is a practical third adapter if a standard HTTP reverse proxy is the goal. It exercises message-oriented delivery over a reliable connection and lets us verify the abstraction without changing OSTP framing inside the messages.
 
 See the [carrier design notes](carriers-design.md) for historical context and the [specification](../specification.md) for the current wire protocol.
