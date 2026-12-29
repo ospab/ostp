@@ -8,6 +8,8 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+- Documented the proposed carrier adapter interface and the compatibility checks required when adding a transport.
+
 - Added Send feedback in Android More settings, using the same address and subject as desktop.
 
 ## [0.5.2-beta.2] - 2026-12-29

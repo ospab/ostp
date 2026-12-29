@@ -1,5 +1,7 @@
 # Carriers: OSTP inside other protocols
 
+For the current integration plan and adapter contract, see [Integrating a carrier](carrier-integration.md).
+
 Applies to OSTP 0.5.0.
 
 Design notes, kept as the history of the decisions. What is implemented is described in the other pages and in the [specification](../specification.md).
