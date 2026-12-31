@@ -9,6 +9,8 @@ use bytes::Bytes;
 use crate::debug_preview::describe_foreign_bytes;
 
 pub mod tls;
+mod ws;
+pub use ws::connect_ws;
 pub use tls::TlsClientOptions;
 
 /// Budget for the TLS handshake and the HTTP upgrade, each.
@@ -198,6 +200,7 @@ where
 pub enum CarrierKind {
     Udp,
     Uot,
+    Ws,
 }
 
 impl CarrierKind {
@@ -210,12 +213,14 @@ impl CarrierKind {
             "udp" if tls || upgrade => Ok(Self::Uot), // legacy settings
             "udp" => Ok(Self::Udp),
             "uot" | "tcp" | "http" => Ok(Self::Uot),
-            _ => anyhow::bail!("unsupported carrier in config: expected udp or uot"),
+            "ws" if upgrade => Ok(Self::Ws),
+            "ws" => anyhow::bail!("ws carrier requires an absolute path"),
+            _ => anyhow::bail!("unsupported carrier in config: expected udp, uot or ws"),
         }
     }
 
     pub fn is_reliable(self) -> bool {
-        self == Self::Uot
+        matches!(self, Self::Uot | Self::Ws)
     }
 
     pub fn supports_udp_diagnostics(self) -> bool {
@@ -232,6 +237,7 @@ pub struct Transport(CarrierSocket);
 enum CarrierSocket {
     Udp(Arc<UdpSocket>),
     Uot(UotSocket),
+    Ws(UotSocket),
 }
 
 #[derive(Clone)]
@@ -243,18 +249,18 @@ struct UotSocket {
 impl UotSocket {
     async fn send(&self, frame: &Bytes) -> std::io::Result<usize> {
         if frame.len() > u16::MAX as usize {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "UoT frame exceeds its length field"));
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "carrier datagram exceeds the size limit"));
         }
         self.tx.send(frame.clone()).await
-            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "uot closed"))?;
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "carrier connection closed"))?;
         Ok(frame.len())
     }
 
     async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         let frame = self.rx.lock().await.recv().await
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "uot closed"))?;
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "carrier connection closed"))?;
         let dst = buf.get_mut(..frame.len())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "UoT frame exceeds the receive buffer"))?;
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "carrier datagram exceeds the receive buffer"))?;
         dst.copy_from_slice(&frame);
         Ok(dst.len())
     }
@@ -269,34 +275,35 @@ impl Transport {
         match &self.0 {
             CarrierSocket::Udp(_) => CarrierKind::Udp,
             CarrierSocket::Uot(_) => CarrierKind::Uot,
+            CarrierSocket::Ws(_) => CarrierKind::Ws,
         }
     }
 
     pub async fn send(&self, frame: &Bytes) -> std::io::Result<usize> {
         match &self.0 {
             CarrierSocket::Udp(sock) => sock.send(frame).await,
-            CarrierSocket::Uot(sock) => sock.send(frame).await,
+            CarrierSocket::Uot(sock) | CarrierSocket::Ws(sock) => sock.send(frame).await,
         }
     }
 
     pub async fn send_to(&self, frame: &Bytes, target: std::net::SocketAddr) -> std::io::Result<usize> {
         match &self.0 {
             CarrierSocket::Udp(sock) => sock.send_to(frame, target).await,
-            CarrierSocket::Uot(sock) => sock.send(frame).await,
+            CarrierSocket::Uot(sock) | CarrierSocket::Ws(sock) => sock.send(frame).await,
         }
     }
 
     pub async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match &self.0 {
             CarrierSocket::Udp(sock) => sock.recv(buf).await,
-            CarrierSocket::Uot(sock) => sock.recv(buf).await,
+            CarrierSocket::Uot(sock) | CarrierSocket::Ws(sock) => sock.recv(buf).await,
         }
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         match &self.0 {
             CarrierSocket::Udp(sock) => sock.local_addr(),
-            CarrierSocket::Uot(_) => Ok(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
+            CarrierSocket::Uot(_) | CarrierSocket::Ws(_) => Ok(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
         }
     }
 
@@ -341,7 +348,9 @@ mod tests {
             assert_eq!(CarrierKind::from_settings(alias, false, false).unwrap(), Uot);
         }
         assert_eq!(CarrierKind::from_settings("udp", true, false).unwrap(), Uot);
-        assert!(CarrierKind::from_settings("ws", true, true).is_err());
+        assert_eq!(CarrierKind::from_settings("ws", true, true).unwrap(), CarrierKind::Ws);
+        assert!(CarrierKind::from_settings("ws", true, false).is_err());
+        assert!(CarrierKind::from_settings("unknown", true, true).is_err());
     }
 
     #[tokio::test]

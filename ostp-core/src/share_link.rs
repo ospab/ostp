@@ -17,6 +17,7 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(
 pub enum LinkTransport {
     Udp,
     Uot,
+    Ws,
 }
 
 impl LinkTransport {
@@ -24,6 +25,7 @@ impl LinkTransport {
         match self {
             LinkTransport::Udp => "udp",
             LinkTransport::Uot => "uot",
+            LinkTransport::Ws => "ws",
         }
     }
 }
@@ -146,7 +148,8 @@ impl ShareLink {
                     link.transport = match v.to_ascii_lowercase().as_str() {
                         "udp" => LinkTransport::Udp,
                         "uot" | "tcp" | "http" => LinkTransport::Uot,
-                        _ => bail!("unsupported carrier in link: expected udp or uot"),
+                        "ws" => LinkTransport::Ws,
+                        _ => bail!("unsupported carrier in link: expected udp, uot or ws"),
                     }
                 }
                 "tls" => link.tls = truthy(&v),
@@ -165,7 +168,9 @@ impl ShareLink {
             }
         }
         // TLS and HTTP upgrade only exist on the TCP carrier.
-        if link.tls || link.path.is_some() {
+        if link.transport == LinkTransport::Ws {
+            anyhow::ensure!(link.path.as_deref().is_some_and(|path| path.starts_with('/')), "ws carrier requires an absolute path");
+        } else if link.tls || link.path.is_some() {
             link.transport = LinkTransport::Uot;
         }
         Ok(link)
@@ -232,6 +237,14 @@ mod tests {
     use super::*;
 
     /// The hand-built forms the constructors replaced.
+    #[test]
+    fn websocket_round_trips_as_a_distinct_carrier() {
+        let link = ShareLink::parse("ostp://k@h:443?type=ws&tls=1&path=%2Fx").unwrap();
+        assert_eq!(link.transport, LinkTransport::Ws);
+        assert!(link.tls);
+        assert_eq!(ShareLink::parse(&link.to_uri()).unwrap().transport, LinkTransport::Ws);
+    }
+
     #[test]
     fn rejects_explicit_unknown_carriers_even_with_tls() {
         for query in ["type=ws", "type=", "type=quic&tls=1", "type=udp&type=ws"] {

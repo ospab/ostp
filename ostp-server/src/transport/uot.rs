@@ -1,5 +1,7 @@
 use anyhow::Result;
 use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::{WebSocketStream, tungstenite::{Message, protocol::{Role, WebSocketConfig}}};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +36,30 @@ pub const AUTH_TIMEOUT: Duration = Duration::from_secs(20);
 /// session survives, as with `IDLE_TIMEOUT`: the client can carry on over a
 /// new connection.
 pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Reliable carriers accepted by the TCP listener.
+#[derive(Clone, Copy)]
+enum TcpFraming {
+    Uot,
+    WebSocket,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_websocket_connection<S>(
+    stream: S,
+    peer_addr: SocketAddr,
+    tcp_map: Arc<RwLock<HashMap<SocketAddr, mpsc::Sender<Bytes>>>>,
+    inbound: impl Into<crate::shards::Inbound>,
+    unauth: Option<UnauthGuard>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    handle_connection(
+        stream, peer_addr, tcp_map, inbound, unauth, IDLE_TIMEOUT, AUTH_TIMEOUT,
+        WRITE_STALL_TIMEOUT, TcpFraming::WebSocket,
+    ).await
+}
 
 /// `unauth` is the source's slot among not-yet-authenticated connections; it
 /// is given back as soon as the server has answered (a reply is only ever
@@ -80,11 +106,75 @@ async fn handle_tcp_connection_with_timeouts<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    handle_connection(
+        stream, peer_addr, tcp_map, udp_tx, unauth, idle, auth_timeout, write_stall, TcpFraming::Uot,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_connection<S>(
+    stream: S,
+    peer_addr: SocketAddr,
+    tcp_map: Arc<RwLock<HashMap<SocketAddr, mpsc::Sender<Bytes>>>>,
+    udp_tx: impl Into<crate::shards::Inbound>,
+    unauth: Option<UnauthGuard>,
+    idle: Duration,
+    auth_timeout: Duration,
+    write_stall: Duration,
+    framing: TcpFraming,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    use futures_util::{Sink, Stream};
+    use std::{io, pin::Pin};
+
+    type PacketReader<'a> = Pin<Box<dyn Stream<Item = io::Result<Bytes>> + Send + 'a>>;
+    type PacketWriter<'a> = Pin<Box<dyn Sink<Bytes, Error = io::Error> + Send + 'a>>;
+
+    let (mut packets, mut output, queue_size): (PacketReader<'_>, PacketWriter<'_>, _) = match framing {
+        TcpFraming::Uot => {
+            let (read_half, write_half) = tokio::io::split(stream);
+            let packets = futures_util::stream::unfold(read_half, |mut reader| async move {
+                let packet = async {
+                    let len = reader.read_u16().await? as usize;
+                    let mut data = vec![0; len];
+                    reader.read_exact(&mut data).await?;
+                    Ok(Bytes::from(data))
+                }.await;
+                Some((packet, reader))
+            });
+            let output = futures_util::sink::unfold(write_half, |mut writer, packet: Bytes| async move {
+                let mut out = BytesMut::with_capacity(2 + packet.len());
+                out.put_u16(packet.len() as u16);
+                out.put_slice(&packet);
+                writer.write_all(&out).await?;
+                Ok(writer)
+            });
+            (Box::pin(packets), Box::pin(output), 16384)
+        }
+        TcpFraming::WebSocket => {
+            let config = WebSocketConfig::default().read_buffer_size(8192).write_buffer_size(0)
+                .max_message_size(Some(u16::MAX as usize)).max_frame_size(Some(u16::MAX as usize));
+            let (writer, reader) = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await.split();
+            let packets = reader.filter_map(|message| async {
+                match message {
+                    Ok(Message::Binary(data)) => Some(Ok(data)),
+                    // Tungstenite queues protocol replies and flushes them on subsequent reads.
+                    Ok(Message::Ping(_) | Message::Pong(_) | Message::Close(_)) => None,
+                    _ => Some(Err(io::Error::other("invalid OSTP WebSocket message"))),
+                }
+            });
+            let output = writer.sink_map_err(|_| io::Error::other("WebSocket write failed"))
+                .with(|packet| std::future::ready(Ok(Message::Binary(packet))));
+            (Box::pin(packets), Box::pin(output), 64)
+        }
+    };
     crate::logs::uot_connected(peer_addr);
     let udp_tx: crate::shards::Inbound = udp_tx.into();
 
     // Register this connection in the map
-    let (tx, mut rx) = mpsc::channel::<Bytes>(16384);
+    let (tx, mut rx) = mpsc::channel::<Bytes>(queue_size);
     // Weak: a strong sender kept here would stop a replaced connection from
     // ending (its writer waits for every sender to go away).
     let me = tx.downgrade();
@@ -92,22 +182,21 @@ where
         tcp_map.write().await.insert(peer_addr, tx);
     }
 
-    let (mut read_half, mut write_half) = tokio::io::split(stream);
     let authenticated = Arc::new(AtomicBool::new(false));
     let auth_deadline = tokio::time::Instant::now() + auth_timeout;
 
-    // Writer: length-prefix (u16 BE) each outbound datagram. OSTP datagrams are
-    // always well under 64 KiB (MTU-bounded), so the u16 prefix never truncates.
     let writer_authed = authenticated.clone();
     let drain = crate::carrier_queue::register(peer_addr);
     let mut meter = crate::carrier_queue::Meter::new(drain.clone());
     let writer = async move {
         let mut unauth = unauth;
         while let Some(packet) = rx.recv().await {
-            let mut out = BytesMut::with_capacity(2 + packet.len());
-            out.put_u16(packet.len() as u16);
-            out.put_slice(&packet);
-            match tokio::time::timeout(write_stall, write_half.write_all(&out)).await {
+            let wire_size = packet.len() + match framing {
+                TcpFraming::Uot => 2,
+                TcpFraming::WebSocket if packet.len() < 126 => 2,
+                TcpFraming::WebSocket => 4,
+            };
+            match tokio::time::timeout(write_stall, output.send(packet)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => break,
                 Err(_) => {
@@ -116,28 +205,16 @@ where
                 }
             }
             // How fast this connection really drains (see carrier_queue).
-            meter.written(out.len(), rx.len(), std::time::Instant::now());
+            meter.written(wire_size, rx.len(), std::time::Instant::now());
             if !writer_authed.swap(true, Ordering::Relaxed) {
                 drop(unauth.take());
             }
         }
     };
 
-    // Reader: reassemble length-prefixed frames off the TCP stream (read_exact
-    // handles TCP segmentation) and forward each to the UDP dispatch path.
     let reader = async move {
-        let mut len_buf = [0u8; 2];
         loop {
-            // The whole frame must arrive within `idle`: a peer that stops
-            // halfway through one is as dead as one that sends nothing.
-            // Until the server has replied, the deadline is fixed: frames do
-            // not extend it.
-            let frame = async {
-                read_half.read_exact(&mut len_buf).await?;
-                let mut data = vec![0u8; u16::from_be_bytes(len_buf) as usize];
-                read_half.read_exact(&mut data).await?;
-                Ok::<_, std::io::Error>(data)
-            };
+            let frame = packets.next();
             tokio::pin!(frame);
             let data = loop {
                 let authed = authenticated.load(Ordering::Relaxed);
@@ -148,8 +225,8 @@ where
                 };
                 // Timing out on `&mut frame` keeps a half-read frame intact.
                 match tokio::time::timeout(limit, &mut frame).await {
-                    Ok(Ok(data)) => break Some(data),
-                    Ok(Err(_)) => break None,
+                    Ok(Some(Ok(data))) => break Some(data),
+                    Ok(_) => break None,
                     // The server answered while this frame was awaited: the
                     // deadline no longer applies, only `idle` does.
                     Err(_) if !authed && authenticated.load(Ordering::Relaxed) => continue,
@@ -160,7 +237,7 @@ where
                 }
             };
             let Some(data) = data else { break };
-            if udp_tx.send((Bytes::from(data), peer_addr)).await.is_err() { break; }
+            if udp_tx.send((data, peer_addr)).await.is_err() { break; }
         }
     };
 

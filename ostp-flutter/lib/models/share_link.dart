@@ -12,7 +12,7 @@ class ShareLink {
   String key;
   String host;
   int port;
-  String transport; // 'udp' | 'uot'
+  String transport; // 'udp' | 'uot' | 'ws'
   bool tls;
   String? sni;
   bool insecure;
@@ -107,10 +107,10 @@ class ShareLink {
       switch (k) {
         case 'type':
           final type = v.toLowerCase();
-          if (!const {'udp', 'uot', 'tcp', 'http'}.contains(type)) {
-            throw const FormatException('Unsupported carrier in link: expected udp or uot');
+          if (!const {'udp', 'uot', 'tcp', 'http', 'ws'}.contains(type)) {
+            throw const FormatException('Unsupported carrier in link: expected udp, uot or ws');
           }
-          link.transport = type == 'udp' ? 'udp' : 'uot';
+          link.transport = type == 'udp' || type == 'ws' ? type : 'uot';
           break;
         case 'tls':
           link.tls = _truthy(v);
@@ -148,8 +148,13 @@ class ShareLink {
           break;
       }
     }
-    // TLS and the upgrade path only exist on the TCP carrier.
-    if (link.tls || link.path != null) link.transport = 'uot';
+    if (link.transport == 'ws') {
+      if (!(link.path?.startsWith('/') ?? false)) {
+        throw const FormatException('WebSocket requires an absolute path');
+      }
+    } else if (link.tls || link.path != null) {
+      link.transport = 'uot';
+    }
     if ((link.name?.length ?? 0) > 64) link.name = link.name!.substring(0, 64);
     return link;
   }

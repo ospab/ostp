@@ -2491,34 +2491,22 @@ impl Bridge {
         let kind = crate::transport::CarrierKind::from_settings(
             &self.transport_mode, self.tls, self.ws_path.is_some(),
         )?;
-        if kind == crate::transport::CarrierKind::Uot {
-            // Bound the TCP connect. Without this it inherits the kernel's SYN
-            // retry budget, which is tens of seconds (and can reach ~2 minutes).
-            // That is exactly what made UoT appear to hang on mobile: callers
-            // resolve every address for the server and try IPv6 first (see the
-            // sort in perform_handshake_with_id), and a mobile network that
-            // advertises IPv6 without a working route blackholes the SYN rather
-            // than rejecting it — so the client sat through the full retry
-            // budget before it ever reached the IPv4 address that would have
-            // connected immediately. UDP never showed this because connect() on
-            // a UDP socket only sets the default peer and returns at once.
-            let (transport, mut foreign_rx) = crate::transport::connect_uot(
-                target_ip,
-                port,
-                crate::transport::UotOptions {
-                    ttl: None,
-                    connect_timeout: UOT_CONNECT_TIMEOUT,
-                    // Name, not the resolved IP: the certificate and the web
-                    // server's vhost are for the domain, on every resolved
-                    // address and on the NAT64 fallback alike.
-                    tls: self.tls.then(|| crate::transport::TlsClientOptions {
-                        sni: self.tls_sni.clone().unwrap_or_else(|| server_host(&self.server_addr)),
-                        insecure: self.tls_insecure,
-                    }),
-                    ws_path: self.ws_path.clone(),
-                    http_host: self.tls_sni.clone().unwrap_or_else(|| server_host(&self.server_addr)),
-                },
-            ).await?;
+        if kind.is_reliable() {
+            let options = crate::transport::UotOptions {
+                ttl: None,
+                connect_timeout: UOT_CONNECT_TIMEOUT,
+                tls: self.tls.then(|| crate::transport::TlsClientOptions {
+                    sni: self.tls_sni.clone().unwrap_or_else(|| server_host(&self.server_addr)),
+                    insecure: self.tls_insecure,
+                }),
+                ws_path: self.ws_path.clone(),
+                http_host: self.tls_sni.clone().unwrap_or_else(|| server_host(&self.server_addr)),
+            };
+            if kind == crate::transport::CarrierKind::Ws {
+                return crate::transport::connect_ws(target_ip, port, options).await;
+            }
+            let (transport, mut foreign_rx) =
+                crate::transport::connect_uot(target_ip, port, options).await?;
 
             // Forward foreign-bytes findings into the UI log, but only in debug
             // mode — a successfully-validated ostp frame is genuine server

@@ -745,6 +745,7 @@
           <select id="pm-transport" class="field-input">
             <option value="udp">UDP (default)</option>
             <option value="uot">TCP (UoT)</option>
+            <option value="ws">WebSocket</option>
           </select>
           <p class="field-hint" id="pm-protocol"></p>
           <p class="field-hint warn-hint hidden" id="pm-unverified"></p>
@@ -770,15 +771,15 @@
               <span class="toggle-track"><span class="toggle-thumb"></span></span>
             </label>
           </div>
+            <div class="field-group">
+              <label class="field-label" for="pm-ws-path">Upgrade path</label>
+              <input id="pm-ws-path" class="field-input mono" type="text" placeholder="/path" spellcheck="false" />
+            </div>
           <div id="pm-tls-fields" style="display:none;">
             <div class="field-group">
               <label class="field-label" for="pm-sni">Server name (SNI)</label>
               <input id="pm-sni" class="field-input mono" type="text" placeholder="the host from Server" spellcheck="false" />
               <p class="field-hint">Leave blank to verify the certificate against the server hostname.</p>
-            </div>
-            <div class="field-group">
-              <label class="field-label" for="pm-ws-path">Upgrade path</label>
-              <input id="pm-ws-path" class="field-input mono" type="text" placeholder="only through nginx / apache / caddy" spellcheck="false" />
             </div>
             <div class="toggle-row is-danger">
               <div class="toggle-text">

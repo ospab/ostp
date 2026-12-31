@@ -7,6 +7,7 @@ description = "OSTP server: session dispatcher, relay, TCP sniffing with TLS and
 repository.workspace = true
 
 [dependencies]
+tokio-tungstenite = { version = "0.29", default-features = false }
 anyhow.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["process"] }
@@ -56,5 +57,6 @@ ostp-warp = { path = "../ostp-warp" }
 ostp-warp = { path = "../ostp-warp", features = ["testing"] }
 
 [dev-dependencies]
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }

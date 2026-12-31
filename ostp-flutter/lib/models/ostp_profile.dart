@@ -9,7 +9,7 @@ class OstpProfile {
   String name;
   String serverAddr;
   String accessKey;
-  String transportMode; // 'udp' | 'uot'
+  String transportMode; // 'udp' | 'uot' | 'ws'
   bool active;
 
   bool ttlDesync; // TTL-desync decoys (UDP), auto-calibrated in the engine

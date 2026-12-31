@@ -8,6 +8,7 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+- Added WebSocket and WSS carriers to the server and clients. Existing UoT links keep their framing after HTTP Upgrade.
 - Added an Android Start VPN at boot switch that starts the saved profile after the first unlock and waits for a network.
 - Windows waits for the physical route and retries transient network errors during startup.
 

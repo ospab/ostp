@@ -44,7 +44,7 @@ function invoke(cmd, args) {
 // Only the active profile is compiled into a config and passed to Tauri.
 //
 // Profile shape:
-// { id: string, name: string, server: string, key: string, transport: 'udp'|'uot',
+// { id: string, name: string, server: string, key: string, transport: 'udp'|'uot'|'ws',
 //   tls?: bool, tls_sni?: string, tls_insecure?: bool, ws_path?: string,
 //   server_pk?: string,   // the server's key (the link's pk): present = protocol v6, absent or '' = v5
 //   tun?: bool, dns?: string, owndns?: bool, dnsall?: bool,   // carried by share links, kept for export
@@ -198,9 +198,8 @@ function updateSniHint() {
 }
 pmServer.addEventListener('input', updateSniHint);
 
-// TLS only exists on UoT; its details only while it is on.
 function updateTlsVisibility() {
-  pmTlsGroup.classList.toggle('hidden', pmTransport.value !== 'uot');
+  pmTlsGroup.classList.toggle('hidden', pmTransport.value === 'udp');
   pmTlsFields.style.display = pmTls.checked ? '' : 'none';
 }
 pmTransport.addEventListener('change', updateTlsVisibility);
@@ -226,12 +225,12 @@ function setTlsFields(p) {
 }
 
 function tlsFieldsFromEditor() {
-  const uot = pmTransport.value === 'uot';
+  const tcp = pmTransport.value !== 'udp';
   return {
-    tls: uot && pmTls.checked,
+    tls: tcp && pmTls.checked,
     tls_sni: pmSni.value.trim(),
     tls_insecure: pmTlsInsecure.checked,
-    ws_path: pmWsPath.value.trim(),
+    ws_path: tcp ? pmWsPath.value.trim() : '',
   };
 }
 const pmDnsGroup  = $('pm-dns-group');
@@ -579,7 +578,7 @@ function buildConfig() {
       mode: active.transport || 'udp',
       ttl_desync: !!s.ttlDesync,
       ttl_desync_auto: true,
-      tls: (active.transport === 'uot') && !!active.tls,
+      tls: (active.transport !== 'udp') && !!active.tls,
       tls_sni: active.tls_sni || null,
       tls_insecure: !!active.tls_insecure,
       ws_path: active.ws_path || null
@@ -1082,6 +1081,7 @@ function renderDesktopProfiles() {
 }
 
 function transportLabel(profile) {
+  if (profile.transport === 'ws') return profile.tls ? 'WSS' : 'WebSocket';
   return profile.transport === 'uot' ? (profile.tls ? 'UoT · TLS' : 'UoT') : 'UDP';
 }
 
@@ -1187,6 +1187,9 @@ function saveProfileFromEditor() {
     showToast('The TLS name or the path is too long', 'error'); return;
   }
   const candidate = { server, key, transport: pmTransport.value, ...tlsFieldsFromEditor() };
+  if (candidate.transport === 'ws' && !candidate.ws_path.startsWith('/')) {
+    showToast('Enter the WebSocket path starting with /', 'error'); pmWsPath.focus(); return;
+  }
   const twin = profiles.find(p => p.id !== editingProfileId && p.key === key && p.server === server && carrierOf(p) === carrierOf(candidate));
   if (twin) { showToast(`This profile already exists as "${twin.name || twin.server}"`, 'error'); return; }
   if (!editingProfileId && profiles.length >= MAX_PROFILES) {
@@ -1306,10 +1309,10 @@ function parseOstpLink(raw) {
     const v = linkDecode(eq >= 0 ? pair.slice(eq + 1) : '');
     if (k === 'type') {
       const type = v.toLowerCase();
-      if (!['udp', 'uot', 'tcp', 'http'].includes(type)) {
-        throw new Error('Unsupported carrier in link: expected udp or uot');
+      if (!['udp', 'uot', 'tcp', 'http', 'ws'].includes(type)) {
+        throw new Error('Unsupported carrier in link: expected udp, uot or ws');
       }
-      out.transport = type === 'udp' ? 'udp' : 'uot';
+      out.transport = ['udp', 'ws'].includes(type) ? type : 'uot';
     } else if (k === 'tls') out.tls = truthy(v);
     else if (k === 'sni') out.tls_sni = v;
     else if (k === 'insecure') out.tls_insecure = truthy(v);
@@ -1324,7 +1327,9 @@ function parseOstpLink(raw) {
   out.tls_sni = out.tls_sni.trim().slice(0, LIMITS.sni);
   out.ws_path = out.ws_path.trim().slice(0, LIMITS.path);
   out.name = cleanName(out.name) || host;
-  if (out.tls || out.ws_path) out.transport = 'uot';
+  if (out.transport === 'ws') {
+    if (!out.ws_path.startsWith('/')) throw new Error('WebSocket requires an absolute path');
+  } else if (out.tls || out.ws_path) out.transport = 'uot';
   return out;
 }
 
@@ -1358,13 +1363,13 @@ function importFromLink(raw) {
 
 // ── SHARE ─────────────────────────────────────────────────────────────
 function buildShareLink(p) {
-  const uot = p.transport === 'uot';
-  const tls = uot && !!p.tls;
-  const params = [`type=${uot ? 'uot' : 'udp'}`];
+  const transport = p.transport || 'udp';
+  const tls = transport !== 'udp' && !!p.tls;
+  const params = [`type=${transport}`];
   if (tls) params.push('tls=1');
   if (tls && p.tls_sni) params.push(`sni=${linkEncode(p.tls_sni)}`);
   if (tls && p.tls_insecure) params.push('insecure=1');
-  if (uot && p.ws_path) params.push(`path=${linkEncode(p.ws_path)}`);
+  if (transport !== 'udp' && p.ws_path) params.push(`path=${linkEncode(p.ws_path)}`);
   if (p.tun) params.push('tun=true');
   if (p.dns) params.push(`dns=${linkEncode(p.dns)}`);
   if (p.owndns) params.push('owndns=true');
@@ -1438,7 +1443,7 @@ function timeAgo(ms) {
   return `${Math.floor(m / 1440)} d ago`;
 }
 
-function carrierOf(p) { return p.transport === 'uot' && p.tls ? 'tls' : (p.transport || 'udp'); }
+function carrierOf(p) { if (p.transport === 'ws') return p.tls ? 'wss' : 'ws'; return p.transport === 'uot' && p.tls ? 'tls' : (p.transport || 'udp'); }
 
 // Rewrites the subscription's profiles from a fetched document, keeping the
 // active carrier and per-profile tweaks.

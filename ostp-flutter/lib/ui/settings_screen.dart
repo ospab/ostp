@@ -69,7 +69,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         p.id != exceptId &&
         p.accessKey == key &&
         p.serverAddr == server &&
-        (p.tls ? 'tls' : p.transportMode) == carrier);
+        (p.tls && p.transportMode == 'uot' ? 'tls' : p.transportMode) == carrier);
     return dup ? 'This server is already in the list.' : null;
   }
 
@@ -647,6 +647,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     items: const [
                       DropdownMenuItem(value: 'udp', child: Text('UDP')),
                       DropdownMenuItem(value: 'uot', child: Text('TCP (UoT)')),
+                      DropdownMenuItem(value: 'ws', child: Text('WebSocket')),
                     ],
                     onChanged: (v) {
                       if (v != null) setDialogState(() => transportMode = v);
@@ -665,10 +666,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       child: Text(unverifiedServerText,
                           style: TextStyle(fontSize: 12, height: 1.4, color: Colors.amberAccent)),
                     ),
-                  // TLS only applies to the UoT (TCP) carrier, so the section
-                  // is hidden under UDP. Reactive: switching Carrier above
-                  // calls setDialogState, which rebuilds this.
-                  if (transportMode == 'uot') ...[
+                  if (transportMode != 'udp') ...[
                     const Divider(height: 32),
                     const Text('TLS', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.white54, letterSpacing: 1.0)),
                     SwitchListTile(
@@ -677,6 +675,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       subtitle: const Text('Real TLS to the server\'s domain certificate', style: TextStyle(fontSize: 12, color: Colors.white54)),
                       value: tls,
                       onChanged: (v) => setDialogState(() => tls = v),
+                    ),
+                    TextField(
+                      controller: wsPathCtrl,
+                      inputFormatters: [LengthLimitingTextInputFormatter(255)],
+                      decoration: const InputDecoration(labelText: 'Upgrade path', hintText: '/path'),
                     ),
                     if (tls) ...[
                       TextField(
@@ -691,11 +694,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ),
                       ),
                       const SizedBox(height: 8),
-                      TextField(
-                        controller: wsPathCtrl,
-                        inputFormatters: [LengthLimitingTextInputFormatter(255)],
-                        decoration: const InputDecoration(labelText: 'Upgrade path', hintText: 'only through nginx/apache/caddy'),
-                      ),
                       SwitchListTile(
                         contentPadding: EdgeInsets.zero,
                         title: const Text("Don't verify certificate", style: TextStyle(fontSize: 14, color: Colors.redAccent)),
@@ -768,6 +766,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     );
                     return;
                   }
+                  if (transportMode == 'ws' && !wsPathCtrl.text.trim().startsWith('/')) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('Enter the WebSocket path starting with /')),
+                    );
+                    return;
+                  }
                   final problem = _addProblem(server, key, tls && transportMode == 'uot' ? 'tls' : transportMode,
                       exceptId: profile?.id);
                   if (problem != null && (isNew || problem.startsWith('This'))) {
@@ -785,10 +789,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         transportMode: transportMode,
                         active: wasEmpty,
                         ttlDesync: ttlDesync,
-                        tls: transportMode == 'uot' && tls,
+                        tls: transportMode != 'udp' && tls,
                         tlsSni: sniCtrl.text.trim(),
                         tlsInsecure: tlsInsecure,
-                        wsPath: wsPathCtrl.text.trim(),
+                        wsPath: transportMode == 'udp' ? '' : wsPathCtrl.text.trim(),
                       ));
                     } else {
                       profile.name = nameCtrl.text.trim().isNotEmpty ? nameCtrl.text.trim() : server;
@@ -796,10 +800,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       profile.accessKey = key;
                       profile.transportMode = transportMode;
                       profile.ttlDesync = ttlDesync;
-                      profile.tls = transportMode == 'uot' && tls;
+                      profile.tls = transportMode != 'udp' && tls;
                       profile.tlsSni = sniCtrl.text.trim();
                       profile.tlsInsecure = tlsInsecure;
-                      profile.wsPath = wsPathCtrl.text.trim();
+                      profile.wsPath = transportMode == 'udp' ? '' : wsPathCtrl.text.trim();
                       if (filtersDns(profile)) profile.dnsChoice = dnsChoice;
                     }
                     _saveProfiles();
@@ -827,7 +831,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
     link.key = p.accessKey;
     link.transport = p.transportMode;
-    link.tls = p.transportMode == 'uot' && p.tls;
+    link.tls = p.transportMode != 'udp' && p.tls;
     if (link.tls) {
       link.sni = p.tlsSni.isEmpty ? null : p.tlsSni;
       link.insecure = p.tlsInsecure;

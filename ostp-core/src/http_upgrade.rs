@@ -6,6 +6,8 @@
 use base64::Engine;
 use sha1::{Digest, Sha1};
 
+pub const OSTP_WS_PROTOCOL: &str = "ostp";
+
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 /// Upper bound on a request or response head; anything larger is not ours.

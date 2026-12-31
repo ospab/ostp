@@ -11,7 +11,7 @@
 
 use anyhow::Result;
 use bytes::{Bytes, BytesMut};
-use ostp_core::http_upgrade::{build_upgrade_response, find_head_end, ws_accept_key, MAX_HEAD_BYTES};
+use ostp_core::http_upgrade::{build_upgrade_response, find_head_end, ws_accept_key, MAX_HEAD_BYTES, OSTP_WS_PROTOCOL};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -276,13 +276,23 @@ where
     }
     crate::logs::upgrade_from(upgrade.forwarded_for, peer);
 
-    s.write_all(&build_upgrade_response(&ws_accept_key(&upgrade.ws_key))).await?;
+    let mut response = build_upgrade_response(&ws_accept_key(&upgrade.ws_key));
+    if upgrade.websocket {
+        response.truncate(response.len() - 2);
+        response.extend_from_slice(format!("Sec-WebSocket-Protocol: {OSTP_WS_PROTOCOL}\r\n\r\n").as_bytes());
+    }
+    s.write_all(&response).await?;
     let leftover = buf.split_off(head_len).freeze();
     let Some(unauth) = unauth_slot(&ctx, upgrade.forwarded_for.unwrap_or(peer.ip()), peer) else {
         crate::logs::too_many_unauthenticated(peer.ip());
         return Ok(());
     };
     drop(permit);
+    if upgrade.websocket {
+        return crate::transport::uot::handle_websocket_connection(
+            Rewind::new(s, leftover), peer, ctx.tcp_map.clone(), ctx.udp_tx.clone(), unauth,
+        ).await;
+    }
     crate::transport::uot::handle_tcp_connection(
         Rewind::new(s, leftover),
         peer,
@@ -357,6 +367,7 @@ fn forwarded_for<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Option<IpAddr>
 
 struct Upgrade {
     ws_key: String,
+    websocket: bool,
     /// The client address a trusted local proxy reported, if any.
     forwarded_for: Option<IpAddr>,
 }
@@ -397,6 +408,22 @@ fn parse_upgrade(head: &[u8], ws_path: Option<&str>, peer: SocketAddr) -> Option
     }
     let ws_key = header("sec-websocket-key").filter(|k| !k.is_empty())?.to_string();
 
+    let websocket = match header("sec-websocket-protocol") {
+        None => false,
+        Some(protocol) if protocol.split(',').any(|p| p.trim() == OSTP_WS_PROTOCOL) => {
+            use base64::Engine;
+            if req.version != Some(1)
+                || header("host").is_none_or(str::is_empty)
+                || header("sec-websocket-version") != Some("13")
+                || base64::engine::general_purpose::STANDARD.decode(&ws_key).ok()?.len() != 16
+            {
+                return None;
+            }
+            true
+        }
+        Some(_) => return None,
+    };
+
     // Only a local web server is trusted to say who the client is; on a public
     // port these headers are attacker-controlled and ignored.
     let forwarded_for = if is_trusted_proxy(peer) {
@@ -405,7 +432,7 @@ fn parse_upgrade(head: &[u8], ws_path: Option<&str>, peer: SocketAddr) -> Option
         None
     };
 
-    Some(Upgrade { ws_key, forwarded_for })
+    Some(Upgrade { ws_key, websocket, forwarded_for })
 }
 
 /// Why a request is not an upgrade to `ws_path`, for the log. `None` when
@@ -596,6 +623,34 @@ mod tests {
         let (frame, from) = udp_rx.recv().await.unwrap();
         assert_eq!(frame.as_ref(), b"abc");
         assert_eq!(from, public());
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_exchanges_binary_datagrams() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (ctx, mut inbound) = ctx(Some("/websocket"));
+            let stream = run(ctx.clone()).await;
+            let mut request = "ws://example.test/websocket".into_client_request().unwrap();
+            request.headers_mut().insert("sec-websocket-protocol", OSTP_WS_PROTOCOL.parse().unwrap());
+            let (mut client, response) = tokio_tungstenite::client_async(request, stream).await.unwrap();
+            assert_eq!(response.headers().get("sec-websocket-protocol").unwrap(), OSTP_WS_PROTOCOL);
+
+            client.send(Message::Ping(Bytes::from_static(b"ping"))).await.unwrap();
+            assert_eq!(client.next().await.unwrap().unwrap(), Message::Pong(Bytes::from_static(b"ping")));
+            client.send(Message::Binary(Bytes::from_static(b"request"))).await.unwrap();
+            let (packet, peer) = inbound.recv().await.unwrap();
+            assert_eq!(peer, public());
+            assert_eq!(packet.as_ref(), b"request");
+
+            let reply = ctx.tcp_map.read().await.get(&peer).unwrap().clone();
+            reply.send(Bytes::from_static(b"reply")).await.unwrap();
+            assert_eq!(client.next().await.unwrap().unwrap(), Message::Binary(Bytes::from_static(b"reply")));
+            client.close(None).await.unwrap();
+            assert!(matches!(client.next().await, Some(Ok(Message::Close(_)))));
+        }).await.unwrap();
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 # Integrating a carrier
 
-The first adapter boundary is implemented for UDP and UoT. The contract below also describes the remaining work before a third carrier is added. UoT can run over TCP, with optional TLS and HTTP upgrade. The upgrade in existing UoT links is followed by UoT framing. A WebSocket carrier would use WebSocket framing throughout the connection.
+UDP, UoT, and WebSocket carry OSTP datagrams. UoT runs over TCP and can use TLS and HTTP upgrade. Existing UoT profiles keep using UoT framing after the upgrade. A WebSocket profile carries each datagram in one binary WebSocket message.
 
 ## Where the boundary goes
 
@@ -28,8 +28,14 @@ On the client the seam is [transport/mod.rs](../../../ostp-client/src/transport/
 4. Add an explicit carrier identifier to configuration and share links. Reject explicitly unknown identifiers before dialing. Keep legacy UoT aliases and links working. Gate new subscription entries by client capability or provide a separately selected compatible profile for old clients.
 5. Exercise end-to-end sessions in CI using test addresses. Cover truncated and oversized messages, queue saturation, lost paths, same-carrier reconnect, socket cleanup and Android and Windows routing. Verify that existing UDP and UoT peers still interoperate.
 
-## First implementation
+## WebSocket
 
-Before adding a dependency, move server ingress and replies from address-based lookup to a typed path interface and test both existing carriers against it. WebSocket is a practical third adapter if a standard HTTP reverse proxy is the goal. It exercises message-oriented delivery over a reliable connection and lets us verify the abstraction without changing OSTP framing inside the messages.
+Set `type=ws` and `path=/…` to match the server's `tls.ws_path`. Set `tls=1` to use WSS. The HTTP/1.1 upgrade negotiates the `ostp` subprotocol. A reverse proxy must pass `Sec-WebSocket-Protocol` in both directions. The client fails the connection if the server does not negotiate it. The message limit is 65,535 bytes. OSTP still applies its own MTU limits. [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455)
+
+## Next carriers
+
+- **QUIC.** Start with QUIC DATAGRAM on a dedicated UDP port. Check the negotiated datagram size at connection setup and after path changes. Account for header overhead in the OSTP MTU. Bind replies to the QUIC connection, which can survive a client IP address change. [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221)
+- **WebRTC.** Use a binary DataChannel. Test the first version with unordered delivery and no DataChannel retransmission. Design HTTPS signaling, ICE, TURN deployment, and protection for every socket against routing back into the tunnel. Keep OSTP profile credentials and keys out of signaling. [RFC 8831](https://www.rfc-editor.org/rfc/rfc8831)
+- **DNS and ICMP.** Keep these as prototypes. Measure usable payload, loss, reachability through NAT, and socket privilege requirements first. The profile chooses the carrier explicitly.
 
 See the [carrier design notes](carriers-design.md) for historical context and the [specification](../specification.md) for the current wire protocol.

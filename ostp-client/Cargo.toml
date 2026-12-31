@@ -13,6 +13,7 @@ default = ["rooms"]
 rooms = []
 
 [dependencies]
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
 anyhow.workspace = true
 bytes.workspace = true
 tokio.workspace = true
