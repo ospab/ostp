@@ -1950,6 +1950,7 @@ async fn run_app() -> Result<()> {
                     name: s.name.clone().filter(|n| !n.is_empty()).or_else(|| domain.clone()).unwrap_or_else(|| "OSTP".into()),
                     update_interval_hours: s.update_interval_hours(),
                     include_tls: s.includes("tls"),
+                    include_wss: s.includes("wss"),
                     include_udp: s.includes("udp"),
                 }
             });

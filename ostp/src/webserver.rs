@@ -168,7 +168,7 @@ ssl_certificate {cert};\n    ssl_certificate_key {key};\n    ssl_protocols TLSv1
 location = {ws_path} {{\n        proxy_pass http://127.0.0.1:{port};\n        proxy_http_version 1.1;\n        \
 proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection \"upgrade\";\n        proxy_set_header Host $host;\n        \
 proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        \
-proxy_buffering off;\n        proxy_read_timeout 5m;\n        proxy_send_timeout 5m;\n    }}\n\
+proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_buffering off;\n        proxy_read_timeout 5m;\n        proxy_send_timeout 5m;\n    }}\n\
 {sub}{panel}    location / {{\n        return 404;\n    }}\n}}\n",
         v6_80 = v6("80", ""),
         v6_443 = v6("443", " ssl"),

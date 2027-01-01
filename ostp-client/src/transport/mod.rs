@@ -201,6 +201,7 @@ pub enum CarrierKind {
     Udp,
     Uot,
     Ws,
+    Wss,
 }
 
 impl CarrierKind {
@@ -213,14 +214,24 @@ impl CarrierKind {
             "udp" if tls || upgrade => Ok(Self::Uot), // legacy settings
             "udp" => Ok(Self::Udp),
             "uot" | "tcp" | "http" => Ok(Self::Uot),
+            "ws" | "wss" if upgrade && (tls || mode.eq_ignore_ascii_case("wss")) => Ok(Self::Wss),
             "ws" if upgrade => Ok(Self::Ws),
-            "ws" => anyhow::bail!("ws carrier requires an absolute path"),
+            "ws" | "wss" => anyhow::bail!("ws carrier requires an absolute path"),
             _ => anyhow::bail!("unsupported carrier in config: expected udp, uot or ws"),
         }
     }
 
     pub fn is_reliable(self) -> bool {
-        matches!(self, Self::Uot | Self::Ws)
+        matches!(self, Self::Uot | Self::Ws | Self::Wss)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Udp => "UDP",
+            Self::Uot => "UoT",
+            Self::Ws => "WS",
+            Self::Wss => "WSS",
+        }
     }
 
     pub fn supports_udp_diagnostics(self) -> bool {
@@ -237,7 +248,7 @@ pub struct Transport(CarrierSocket);
 enum CarrierSocket {
     Udp(Arc<UdpSocket>),
     Uot(UotSocket),
-    Ws(UotSocket),
+    WebSocket(UotSocket, CarrierKind),
 }
 
 #[derive(Clone)]
@@ -275,35 +286,35 @@ impl Transport {
         match &self.0 {
             CarrierSocket::Udp(_) => CarrierKind::Udp,
             CarrierSocket::Uot(_) => CarrierKind::Uot,
-            CarrierSocket::Ws(_) => CarrierKind::Ws,
+            CarrierSocket::WebSocket(_, kind) => *kind,
         }
     }
 
     pub async fn send(&self, frame: &Bytes) -> std::io::Result<usize> {
         match &self.0 {
             CarrierSocket::Udp(sock) => sock.send(frame).await,
-            CarrierSocket::Uot(sock) | CarrierSocket::Ws(sock) => sock.send(frame).await,
+            CarrierSocket::Uot(sock) | CarrierSocket::WebSocket(sock, _) => sock.send(frame).await,
         }
     }
 
     pub async fn send_to(&self, frame: &Bytes, target: std::net::SocketAddr) -> std::io::Result<usize> {
         match &self.0 {
             CarrierSocket::Udp(sock) => sock.send_to(frame, target).await,
-            CarrierSocket::Uot(sock) | CarrierSocket::Ws(sock) => sock.send(frame).await,
+            CarrierSocket::Uot(sock) | CarrierSocket::WebSocket(sock, _) => sock.send(frame).await,
         }
     }
 
     pub async fn recv(&self, buf: &mut [u8]) -> std::io::Result<usize> {
         match &self.0 {
             CarrierSocket::Udp(sock) => sock.recv(buf).await,
-            CarrierSocket::Uot(sock) | CarrierSocket::Ws(sock) => sock.recv(buf).await,
+            CarrierSocket::Uot(sock) | CarrierSocket::WebSocket(sock, _) => sock.recv(buf).await,
         }
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
         match &self.0 {
             CarrierSocket::Udp(sock) => sock.local_addr(),
-            CarrierSocket::Uot(_) | CarrierSocket::Ws(_) => Ok(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
+            CarrierSocket::Uot(_) | CarrierSocket::WebSocket(_, _) => Ok(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
         }
     }
 
@@ -348,7 +359,7 @@ mod tests {
             assert_eq!(CarrierKind::from_settings(alias, false, false).unwrap(), Uot);
         }
         assert_eq!(CarrierKind::from_settings("udp", true, false).unwrap(), Uot);
-        assert_eq!(CarrierKind::from_settings("ws", true, true).unwrap(), CarrierKind::Ws);
+        assert_eq!(CarrierKind::from_settings("ws", true, true).unwrap(), CarrierKind::Wss);
         assert!(CarrierKind::from_settings("ws", true, false).is_err());
         assert!(CarrierKind::from_settings("unknown", true, true).is_err());
     }

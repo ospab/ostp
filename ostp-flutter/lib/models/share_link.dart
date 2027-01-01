@@ -100,6 +100,7 @@ class ShareLink {
 
     if (host.length > 255) throw const FormatException('link has a host name that is too long');
     final link = ShareLink(key: key, host: host, port: port);
+    var forceWss = false;
     for (final pair in query.split('&').where((p) => p.isNotEmpty)) {
       final eq = pair.indexOf('=');
       final k = eq >= 0 ? pair.substring(0, eq) : pair;
@@ -107,10 +108,15 @@ class ShareLink {
       switch (k) {
         case 'type':
           final type = v.toLowerCase();
-          if (!const {'udp', 'uot', 'tcp', 'http', 'ws'}.contains(type)) {
+          if (!const {'udp', 'uot', 'tcp', 'http', 'ws', 'wss'}.contains(type)) {
             throw const FormatException('Unsupported carrier in link: expected udp, uot or ws');
           }
-          link.transport = type == 'udp' || type == 'ws' ? type : 'uot';
+          forceWss = type == 'wss';
+          link.transport = switch (type) {
+            'udp' => 'udp',
+            'ws' || 'wss' => 'ws',
+            _ => 'uot',
+          };
           break;
         case 'tls':
           link.tls = _truthy(v);
@@ -149,6 +155,7 @@ class ShareLink {
       }
     }
     if (link.transport == 'ws') {
+      link.tls = link.tls || forceWss;
       if (!(link.path?.startsWith('/') ?? false)) {
         throw const FormatException('WebSocket requires an absolute path');
       }

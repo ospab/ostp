@@ -69,7 +69,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         p.id != exceptId &&
         p.accessKey == key &&
         p.serverAddr == server &&
-        (p.tls && p.transportMode == 'uot' ? 'tls' : p.transportMode) == carrier);
+        (p.tls && p.transportMode == 'ws' ? 'wss' : (p.tls && p.transportMode == 'uot' ? 'tls' : p.transportMode)) == carrier);
     return dup ? 'This server is already in the list.' : null;
   }
 
@@ -598,6 +598,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     String transportMode = profile?.transportMode ?? 'udp';
     bool ttlDesync = profile?.ttlDesync ?? false;
     bool tls = profile?.tls ?? false;
+    if (transportMode == 'ws' && tls) transportMode = 'wss';
     bool tlsInsecure = profile?.tlsInsecure ?? false;
     final sniCtrl = TextEditingController(text: profile?.tlsSni ?? '');
     final wsPathCtrl = TextEditingController(text: profile?.wsPath ?? '');
@@ -647,7 +648,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     items: const [
                       DropdownMenuItem(value: 'udp', child: Text('UDP')),
                       DropdownMenuItem(value: 'uot', child: Text('TCP (UoT)')),
-                      DropdownMenuItem(value: 'ws', child: Text('WebSocket')),
+                      DropdownMenuItem(value: 'ws', child: Text('WebSocket (WS)')),
+                      DropdownMenuItem(value: 'wss', child: Text('WebSocket over TLS (WSS)')),
                     ],
                     onChanged: (v) {
                       if (v != null) setDialogState(() => transportMode = v);
@@ -669,7 +671,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   if (transportMode != 'udp') ...[
                     const Divider(height: 32),
                     const Text('TLS', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: Colors.white54, letterSpacing: 1.0)),
-                    SwitchListTile(
+                    if (transportMode == 'uot') SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('TLS (HTTPS)', style: TextStyle(fontSize: 14)),
                       subtitle: const Text('Real TLS to the server\'s domain certificate', style: TextStyle(fontSize: 12, color: Colors.white54)),
@@ -681,7 +683,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       inputFormatters: [LengthLimitingTextInputFormatter(255)],
                       decoration: const InputDecoration(labelText: 'Upgrade path', hintText: '/path'),
                     ),
-                    if (tls) ...[
+                    if (transportMode == 'wss' || (transportMode == 'uot' && tls)) ...[
                       TextField(
                         controller: sniCtrl,
                         inputFormatters: [LengthLimitingTextInputFormatter(255)],
@@ -766,7 +768,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     );
                     return;
                   }
-                  if (transportMode == 'ws' && !wsPathCtrl.text.trim().startsWith('/')) {
+                  if ((transportMode == 'ws' || transportMode == 'wss') && !wsPathCtrl.text.trim().startsWith('/')) {
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Enter the WebSocket path starting with /')),
                     );
@@ -786,10 +788,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         name: nameCtrl.text.trim().isNotEmpty ? nameCtrl.text.trim() : server,
                         serverAddr: server,
                         accessKey: key,
-                        transportMode: transportMode,
+                        transportMode: transportMode == 'wss' ? 'ws' : transportMode,
                         active: wasEmpty,
                         ttlDesync: ttlDesync,
-                        tls: transportMode != 'udp' && tls,
+                        tls: transportMode == 'wss' || (transportMode == 'uot' && tls),
                         tlsSni: sniCtrl.text.trim(),
                         tlsInsecure: tlsInsecure,
                         wsPath: transportMode == 'udp' ? '' : wsPathCtrl.text.trim(),
@@ -798,9 +800,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       profile.name = nameCtrl.text.trim().isNotEmpty ? nameCtrl.text.trim() : server;
                       profile.serverAddr = server;
                       profile.accessKey = key;
-                      profile.transportMode = transportMode;
+                      profile.transportMode = transportMode == 'wss' ? 'ws' : transportMode;
                       profile.ttlDesync = ttlDesync;
-                      profile.tls = transportMode != 'udp' && tls;
+                      profile.tls = transportMode == 'wss' || (transportMode == 'uot' && tls);
                       profile.tlsSni = sniCtrl.text.trim();
                       profile.tlsInsecure = tlsInsecure;
                       profile.wsPath = transportMode == 'udp' ? '' : wsPathCtrl.text.trim();

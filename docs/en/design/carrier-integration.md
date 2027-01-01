@@ -32,6 +32,8 @@ On the client the seam is [transport/mod.rs](../../../ostp-client/src/transport/
 
 Set `type=ws` and `path=/…` to match the server's `tls.ws_path`. Set `tls=1` to use WSS. The HTTP/1.1 upgrade negotiates the `ostp` subprotocol. A reverse proxy must pass `Sec-WebSocket-Protocol` in both directions. The client fails the connection if the server does not negotiate it. The message limit is 65,535 bytes. OSTP still applies its own MTU limits. [RFC 6455](https://www.rfc-editor.org/rfc/rfc6455)
 
+Choose WSS explicitly in the profile editor or use carrier mode `wss`. Subscription operators can opt in with `ostp sub set --include tls,wss,udp`. WSS links use `type=ws&tls=1` for compatibility with beta.3. When a reverse proxy terminates TLS on loopback, it must overwrite `X-Forwarded-Proto` with the actual scheme for the server to label the connection WSS.
+
 ## Next carriers
 
 - **QUIC.** Start with QUIC DATAGRAM on a dedicated UDP port. Check the negotiated datagram size at connection setup and after path changes. Account for header overhead in the OSTP MTU. Bind replies to the QUIC connection, which can survive a client IP address change. [RFC 9221](https://www.rfc-editor.org/rfc/rfc9221)

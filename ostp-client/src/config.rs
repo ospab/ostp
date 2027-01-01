@@ -609,7 +609,7 @@ pub struct SubscriptionCfg {
     pub name: Option<String>,
     /// How often clients re-fetch, in hours (default 12).
     pub update_interval_hours: Option<u32>,
-    /// Which links to hand out, best first: "tls", "udp" (default both).
+    /// Which links to hand out: "tls", "wss", "udp" (default TLS and UDP).
     pub include: Option<Vec<String>>,
 }
 
@@ -628,7 +628,7 @@ impl SubscriptionCfg {
     }
 
     pub fn includes(&self, kind: &str) -> bool {
-        self.include.as_ref().map_or(true, |v| v.iter().any(|k| k == kind))
+        self.include.as_ref().map_or(matches!(kind, "tls" | "udp"), |v| v.iter().any(|k| k == kind))
     }
 
     pub fn validate(&self, domain: Option<&str>, tls: Option<&TlsServerCfg>, webpath: Option<&str>) -> Result<()> {
@@ -657,9 +657,12 @@ impl SubscriptionCfg {
                 anyhow::bail!("subscription.path {p} overlaps {what}");
             }
         }
+        if self.includes("wss") && ws.is_empty() {
+            anyhow::bail!("subscription.include wss requires tls.ws_path");
+        }
         if let Some(v) = &self.include {
-            if let Some(bad) = v.iter().find(|k| !matches!(k.as_str(), "tls" | "udp")) {
-                anyhow::bail!("subscription.include accepts \"tls\" and \"udp\" (got '{bad}')");
+            if let Some(bad) = v.iter().find(|k| !matches!(k.as_str(), "tls" | "wss" | "udp")) {
+                anyhow::bail!("subscription.include accepts \"tls\", \"wss\" and \"udp\" (got '{bad}')");
             }
             if v.is_empty() {
                 anyhow::bail!("subscription.include must name at least one link kind");

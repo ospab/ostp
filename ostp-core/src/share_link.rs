@@ -140,16 +140,18 @@ impl ShareLink {
         let port: u16 = port.parse().map_err(|_| anyhow!("invalid port '{port}'"))?;
 
         let mut link = ShareLink::new(key, host, port);
+        let mut force_wss = false;
         for pair in query.split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
             let v = decode(v)?;
             match k {
                 "type" => {
+                    force_wss = v.eq_ignore_ascii_case("wss");
                     link.transport = match v.to_ascii_lowercase().as_str() {
                         "udp" => LinkTransport::Udp,
                         "uot" | "tcp" | "http" => LinkTransport::Uot,
-                        "ws" => LinkTransport::Ws,
-                        _ => bail!("unsupported carrier in link: expected udp, uot or ws"),
+                        "ws" | "wss" => LinkTransport::Ws,
+                        _ => bail!("unsupported carrier in link: expected udp, uot, ws or wss"),
                     }
                 }
                 "tls" => link.tls = truthy(&v),
@@ -169,6 +171,7 @@ impl ShareLink {
         }
         // TLS and HTTP upgrade only exist on the TCP carrier.
         if link.transport == LinkTransport::Ws {
+            link.tls |= force_wss;
             anyhow::ensure!(link.path.as_deref().is_some_and(|path| path.starts_with('/')), "ws carrier requires an absolute path");
         } else if link.tls || link.path.is_some() {
             link.transport = LinkTransport::Uot;
@@ -242,6 +245,7 @@ mod tests {
         let link = ShareLink::parse("ostp://k@h:443?type=ws&tls=1&path=%2Fx").unwrap();
         assert_eq!(link.transport, LinkTransport::Ws);
         assert!(link.tls);
+        assert_eq!(link, ShareLink::parse("ostp://k@h:443?type=wss&path=%2Fx").unwrap());
         assert_eq!(ShareLink::parse(&link.to_uri()).unwrap().transport, LinkTransport::Ws);
     }
 

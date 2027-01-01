@@ -69,25 +69,25 @@ pub(crate) fn too_many_unauthenticated(ip: IpAddr) {
     tracing::debug!(target: TRANSPORT, "too many unauthenticated connections from {}, dropping", fmt_ip(ip));
 }
 
-pub(crate) fn upgrade_from(forwarded: Option<IpAddr>, peer: SocketAddr) {
+pub(crate) fn upgrade_from(carrier: &str, forwarded: Option<IpAddr>, peer: SocketAddr) {
     tracing::debug!(
         target: TRANSPORT,
-        "UoT upgrade from {} (via {})",
+        "{carrier} upgrade from {} (via {})",
         fmt_ip(forwarded.unwrap_or(peer.ip())),
         fmt_peer(peer)
     );
 }
 
-pub(crate) fn uot_connected(peer: SocketAddr) {
-    tracing::debug!(target: TRANSPORT, "UoT client connected from {}", fmt_peer(peer));
+pub(crate) fn carrier_connected(carrier: &str, peer: SocketAddr) {
+    tracing::debug!(target: TRANSPORT, "{carrier} client connected from {}", fmt_peer(peer));
 }
 
-pub(crate) fn uot_idle(peer: SocketAddr, limit: std::time::Duration) {
-    tracing::debug!(target: TRANSPORT, "UoT client {} idle or unauthenticated for {limit:?}, closing", fmt_peer(peer));
+pub(crate) fn carrier_idle(carrier: &str, peer: SocketAddr, limit: std::time::Duration) {
+    tracing::debug!(target: TRANSPORT, "{carrier} client {} idle or unauthenticated for {limit:?}, closing", fmt_peer(peer));
 }
 
-pub(crate) fn uot_disconnected(peer: SocketAddr) {
-    tracing::debug!(target: TRANSPORT, "UoT client disconnected: {}", fmt_peer(peer));
+pub(crate) fn carrier_disconnected(carrier: &str, peer: SocketAddr) {
+    tracing::debug!(target: TRANSPORT, "{carrier} client disconnected: {}", fmt_peer(peer));
 }
 
 pub(crate) fn relay_tcp_closed(peer: SocketAddr, e: &dyn std::fmt::Display) {
@@ -210,10 +210,10 @@ pub(crate) mod tests {
             connection_closed(peer, &io_err);
             tls_failed(peer, &io_err);
             too_many_unauthenticated(ip);
-            upgrade_from(Some(ip), peer);
-            uot_connected(peer);
-            uot_idle(peer, std::time::Duration::from_secs(5));
-            uot_disconnected(peer);
+            upgrade_from("UoT", Some(ip), peer);
+            carrier_connected("UoT", peer);
+            carrier_idle("UoT", peer, std::time::Duration::from_secs(5));
+            carrier_disconnected("UoT", peer);
             relay_tcp_closed(peer, &io_err);
             unauthorized_probe(ip, 64);
             relay_rejected(7, 1, &anyhow::anyhow!("{TARGET}: closed to clients"));

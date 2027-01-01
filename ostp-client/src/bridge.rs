@@ -2307,7 +2307,11 @@ impl Bridge {
                 continue;
             }
             let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
-            tracing::info!("Handshake complete: session={:#010x} rtt={:.1}ms", session_id, rtt_ms);
+            tracing::info!("Handshake complete: carrier={} session={:#010x} rtt={:.1}ms", socket.kind().label(), session_id, rtt_ms);
+
+            if matches!(socket.kind(), crate::transport::CarrierKind::Ws | crate::transport::CarrierKind::Wss) {
+                tx.send(UiEvent::Log(format!("{} carrier established", socket.kind().label()))).await.ok();
+            }
 
             return Ok((socket, machine, rtt_ms));
         }
@@ -2495,14 +2499,14 @@ impl Bridge {
             let options = crate::transport::UotOptions {
                 ttl: None,
                 connect_timeout: UOT_CONNECT_TIMEOUT,
-                tls: self.tls.then(|| crate::transport::TlsClientOptions {
+                tls: (self.tls || kind == crate::transport::CarrierKind::Wss).then(|| crate::transport::TlsClientOptions {
                     sni: self.tls_sni.clone().unwrap_or_else(|| server_host(&self.server_addr)),
                     insecure: self.tls_insecure,
                 }),
                 ws_path: self.ws_path.clone(),
                 http_host: self.tls_sni.clone().unwrap_or_else(|| server_host(&self.server_addr)),
             };
-            if kind == crate::transport::CarrierKind::Ws {
+            if matches!(kind, crate::transport::CarrierKind::Ws | crate::transport::CarrierKind::Wss) {
                 return crate::transport::connect_ws(target_ip, port, options).await;
             }
             let (transport, mut foreign_rx) =

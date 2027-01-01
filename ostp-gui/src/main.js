@@ -200,7 +200,8 @@ pmServer.addEventListener('input', updateSniHint);
 
 function updateTlsVisibility() {
   pmTlsGroup.classList.toggle('hidden', pmTransport.value === 'udp');
-  pmTlsFields.style.display = pmTls.checked ? '' : 'none';
+  pmTls.closest('.toggle-row').style.display = pmTransport.value === 'uot' ? '' : 'none';
+  pmTlsFields.style.display = (pmTransport.value === 'wss' || (pmTransport.value === 'uot' && pmTls.checked)) ? '' : 'none';
 }
 pmTransport.addEventListener('change', updateTlsVisibility);
 pmTls.addEventListener('change', updateTlsVisibility);
@@ -227,7 +228,7 @@ function setTlsFields(p) {
 function tlsFieldsFromEditor() {
   const tcp = pmTransport.value !== 'udp';
   return {
-    tls: tcp && pmTls.checked,
+    tls: pmTransport.value === 'wss' || (pmTransport.value === 'uot' && pmTls.checked),
     tls_sni: pmSni.value.trim(),
     tls_insecure: pmTlsInsecure.checked,
     ws_path: tcp ? pmWsPath.value.trim() : '',
@@ -575,7 +576,7 @@ function buildConfig() {
     log: { privacy: logPrivacyOf(s) },
     // The carrier is what lies under OSTP: UDP, or TCP (UoT) with optional TLS.
     carrier: {
-      mode: active.transport || 'udp',
+      mode: active.transport === 'ws' && active.tls ? 'wss' : (active.transport || 'udp'),
       ttl_desync: !!s.ttlDesync,
       ttl_desync_auto: true,
       tls: (active.transport !== 'udp') && !!active.tls,
@@ -1102,7 +1103,7 @@ function profileCard(p, { compact = false, unavailable = '' } = {}) {
         <div class="profile-server">${escHtml(unavailable || p.server)}</div>
       </div>
       ${p.server_pk ? '' : `<span class="profile-warn" title="${escHtml(UNVERIFIED_TEXT)}" aria-label="${escHtml(UNVERIFIED_TEXT)}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 3.9L1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></span>`}
-      <span class="profile-transport-badge">${escHtml(p.transport === 'uot' && p.tls ? 'tls' : (p.transport || 'udp'))}</span>
+      <span class="profile-transport-badge">${escHtml(carrierOf(p))}</span>
       <div class="profile-actions">
         <button class="profile-action-btn btn-share-profile" title="Share profile" data-id="${escHtml(p.id)}">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><line x1="8.59" y1="13.51" x2="15.42" y2="17.49"/><line x1="15.41" y1="6.51" x2="8.59" y2="10.49"/></svg>
@@ -1153,7 +1154,7 @@ function openProfileEditor(id) {
     pmName.value = p.name || '';
     pmServer.value = p.server || '';
     pmKey.value = p.key || '';
-    pmTransport.value = p.transport || 'udp';
+    pmTransport.value = p.transport === 'ws' && p.tls ? 'wss' : (p.transport || 'udp');
     setTlsFields(p);
     setDnsChoiceField(p);
     setProtocolLine(p);
@@ -1186,7 +1187,7 @@ function saveProfileFromEditor() {
   if (pmSni.value.trim().length > LIMITS.sni || pmWsPath.value.trim().length > LIMITS.path) {
     showToast('The TLS name or the path is too long', 'error'); return;
   }
-  const candidate = { server, key, transport: pmTransport.value, ...tlsFieldsFromEditor() };
+  const candidate = { server, key, transport: pmTransport.value === 'wss' ? 'ws' : pmTransport.value, ...tlsFieldsFromEditor() };
   if (candidate.transport === 'ws' && !candidate.ws_path.startsWith('/')) {
     showToast('Enter the WebSocket path starting with /', 'error'); pmWsPath.focus(); return;
   }
@@ -1203,7 +1204,7 @@ function saveProfileFromEditor() {
         name: pmName.value.trim() || server,
         server,
         key,
-        transport: pmTransport.value,
+        transport: candidate.transport,
         ...tlsFieldsFromEditor(),
       };
       applyDnsChoiceField(profiles[idx]);
@@ -1214,7 +1215,7 @@ function saveProfileFromEditor() {
       name: pmName.value.trim() || server,
       server,
       key,
-      transport: pmTransport.value,
+      transport: candidate.transport,
       ...tlsFieldsFromEditor(),
       ...pendingLinkExtras,
     };
@@ -1303,16 +1304,18 @@ function parseOstpLink(raw) {
 
   // server_pk is '' for a v5 link; a link that has `pk` is protocol v6.
   const out = { name: host, server, key, transport: 'udp', tls: false, tls_sni: '', tls_insecure: false, ws_path: '', server_pk: '' };
+  let forceWss = false;
   for (const pair of query.split('&').filter(Boolean)) {
     const eq = pair.indexOf('=');
     const k = eq >= 0 ? pair.slice(0, eq) : pair;
     const v = linkDecode(eq >= 0 ? pair.slice(eq + 1) : '');
     if (k === 'type') {
       const type = v.toLowerCase();
-      if (!['udp', 'uot', 'tcp', 'http', 'ws'].includes(type)) {
+      if (!['udp', 'uot', 'tcp', 'http', 'ws', 'wss'].includes(type)) {
         throw new Error('Unsupported carrier in link: expected udp, uot or ws');
       }
-      out.transport = ['udp', 'ws'].includes(type) ? type : 'uot';
+      forceWss = type === 'wss';
+      out.transport = forceWss ? 'ws' : (['udp', 'ws'].includes(type) ? type : 'uot');
     } else if (k === 'tls') out.tls = truthy(v);
     else if (k === 'sni') out.tls_sni = v;
     else if (k === 'insecure') out.tls_insecure = truthy(v);
@@ -1328,6 +1331,7 @@ function parseOstpLink(raw) {
   out.ws_path = out.ws_path.trim().slice(0, LIMITS.path);
   out.name = cleanName(out.name) || host;
   if (out.transport === 'ws') {
+    out.tls ||= forceWss;
     if (!out.ws_path.startsWith('/')) throw new Error('WebSocket requires an absolute path');
   } else if (out.tls || out.ws_path) out.transport = 'uot';
   return out;
@@ -1347,7 +1351,7 @@ function importFromLink(raw) {
     pmName.value = parsed.name;
     pmServer.value = parsed.server;
     pmKey.value = parsed.key;
-    pmTransport.value = parsed.transport;
+    pmTransport.value = parsed.transport === 'ws' && parsed.tls ? 'wss' : parsed.transport;
     setTlsFields(parsed);
     setDnsChoiceField(parsed);
     setProtocolLine(parsed);

@@ -41,12 +41,13 @@ pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy)]
 enum TcpFraming {
     Uot,
-    WebSocket,
+    WebSocket(&'static str),
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_websocket_connection<S>(
     stream: S,
+    carrier: &'static str,
     peer_addr: SocketAddr,
     tcp_map: Arc<RwLock<HashMap<SocketAddr, mpsc::Sender<Bytes>>>>,
     inbound: impl Into<crate::shards::Inbound>,
@@ -57,7 +58,7 @@ where
 {
     handle_connection(
         stream, peer_addr, tcp_map, inbound, unauth, IDLE_TIMEOUT, AUTH_TIMEOUT,
-        WRITE_STALL_TIMEOUT, TcpFraming::WebSocket,
+        WRITE_STALL_TIMEOUT, TcpFraming::WebSocket(carrier),
     ).await
 }
 
@@ -153,7 +154,7 @@ where
             });
             (Box::pin(packets), Box::pin(output), 16384)
         }
-        TcpFraming::WebSocket => {
+        TcpFraming::WebSocket(_) => {
             let config = WebSocketConfig::default().read_buffer_size(8192).write_buffer_size(0)
                 .max_message_size(Some(u16::MAX as usize)).max_frame_size(Some(u16::MAX as usize));
             let (writer, reader) = WebSocketStream::from_raw_socket(stream, Role::Server, Some(config)).await.split();
@@ -170,7 +171,11 @@ where
             (Box::pin(packets), Box::pin(output), 64)
         }
     };
-    crate::logs::uot_connected(peer_addr);
+    let carrier = match framing {
+        TcpFraming::Uot => "UoT",
+        TcpFraming::WebSocket(carrier) => carrier,
+    };
+    crate::logs::carrier_connected(carrier, peer_addr);
     let udp_tx: crate::shards::Inbound = udp_tx.into();
 
     // Register this connection in the map
@@ -193,8 +198,8 @@ where
         while let Some(packet) = rx.recv().await {
             let wire_size = packet.len() + match framing {
                 TcpFraming::Uot => 2,
-                TcpFraming::WebSocket if packet.len() < 126 => 2,
-                TcpFraming::WebSocket => 4,
+                TcpFraming::WebSocket(_) if packet.len() < 126 => 2,
+                TcpFraming::WebSocket(_) => 4,
             };
             match tokio::time::timeout(write_stall, output.send(packet)).await {
                 Ok(Ok(())) => {}
@@ -231,7 +236,7 @@ where
                     // deadline no longer applies, only `idle` does.
                     Err(_) if !authed && authenticated.load(Ordering::Relaxed) => continue,
                     Err(_) => {
-                        crate::logs::uot_idle(peer_addr, limit);
+                        crate::logs::carrier_idle(carrier, peer_addr, limit);
                         break None;
                     }
                 }
@@ -260,7 +265,7 @@ where
         }
     }
     crate::carrier_queue::unregister(peer_addr, &drain);
-    crate::logs::uot_disconnected(peer_addr);
+    crate::logs::carrier_disconnected(carrier, peer_addr);
     Ok(())
 }
 

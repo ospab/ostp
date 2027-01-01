@@ -8,6 +8,7 @@ Older history is on the [Releases](https://github.com/ospab/ostp/releases) page 
 
 ## [Unreleased]
 
+- Added a dedicated WSS profile option, carrier labels in client and server logs, and opt-in WSS links in subscriptions.
 ## [0.5.2-beta.3] - 2027-01-01
 
 - Added WebSocket and WSS carriers to the server and clients. Existing UoT links keep their framing after HTTP Upgrade.

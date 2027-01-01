@@ -46,7 +46,7 @@ pub struct SubOpts {
     /// How often apps refresh, in hours
     #[arg(long, value_name = "HOURS")]
     pub interval: Option<u32>,
-    /// Links to hand out, best first, comma-separated: tls,udp
+    /// Links to hand out, best first, comma-separated: tls,wss,udp
     #[arg(long, value_delimiter = ',')]
     pub include: Option<Vec<String>>,
     /// Also rewrite the OSTP-managed web-server site so it forwards the subscription path
@@ -213,7 +213,7 @@ fn print_settings(s: &SubscriptionCfg) {
     println!("    Path:          {}/<token>", s.path());
     println!("    Title:         {}", s.name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "(the domain)".into()));
     println!("    Refresh:       every {} h", s.update_interval_hours());
-    let inc: Vec<&str> = ["tls", "udp"].into_iter().filter(|k| s.includes(k)).collect();
+    let inc: Vec<&str> = ["tls", "wss", "udp"].into_iter().filter(|k| s.includes(k)).collect();
     println!("    Links:         {}", inc.join(", "));
 }
 

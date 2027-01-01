@@ -12,7 +12,7 @@ use tokio_tungstenite::tungstenite::{
     protocol::WebSocketConfig,
 };
 
-use super::{CarrierSocket, TLS_HANDSHAKE_TIMEOUT, Transport, UotOptions, UotSocket, WRITE_STALL};
+use super::{CarrierKind, CarrierSocket, TLS_HANDSHAKE_TIMEOUT, Transport, UotOptions, UotSocket, WRITE_STALL};
 
 pub async fn connect_ws(target_ip: IpAddr, port: u16, options: UotOptions) -> Result<Transport> {
     let path = options.ws_path.as_deref().filter(|path| path.starts_with('/'))
@@ -36,15 +36,16 @@ pub async fn connect_ws(target_ip: IpAddr, port: u16, options: UotOptions) -> Re
     match options.tls {
         Some(tls) => {
             let stream = super::tls::wrap_tls(stream, &tls, TLS_HANDSHAKE_TIMEOUT).await?;
-            upgrade(stream, request).await
+            upgrade(stream, request, CarrierKind::Wss).await
         }
-        None => upgrade(stream, request).await,
+        None => upgrade(stream, request, CarrierKind::Ws).await,
     }
 }
 
 async fn upgrade<S>(
     stream: S,
     request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    kind: CarrierKind,
 ) -> Result<Transport>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -95,5 +96,5 @@ where
         }
         let _ = timeout(WRITE_STALL, ws.close(None)).await;
     });
-    Ok(Transport(CarrierSocket::Ws(UotSocket { tx, rx: std::sync::Arc::new(Mutex::new(rx)) })))
+    Ok(Transport(CarrierSocket::WebSocket(UotSocket { tx, rx: std::sync::Arc::new(Mutex::new(rx)) }, kind)))
 }

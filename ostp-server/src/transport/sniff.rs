@@ -274,7 +274,14 @@ where
             return Ok(());
         }
     }
-    crate::logs::upgrade_from(upgrade.forwarded_for, peer);
+    let carrier = if !upgrade.websocket {
+        "UoT"
+    } else if via_tls || upgrade.forwarded_https {
+        "WSS"
+    } else {
+        "WS"
+    };
+    crate::logs::upgrade_from(carrier, upgrade.forwarded_for, peer);
 
     let mut response = build_upgrade_response(&ws_accept_key(&upgrade.ws_key));
     if upgrade.websocket {
@@ -290,7 +297,7 @@ where
     drop(permit);
     if upgrade.websocket {
         return crate::transport::uot::handle_websocket_connection(
-            Rewind::new(s, leftover), peer, ctx.tcp_map.clone(), ctx.udp_tx.clone(), unauth,
+            Rewind::new(s, leftover), carrier, peer, ctx.tcp_map.clone(), ctx.udp_tx.clone(), unauth,
         ).await;
     }
     crate::transport::uot::handle_tcp_connection(
@@ -368,6 +375,7 @@ fn forwarded_for<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Option<IpAddr>
 struct Upgrade {
     ws_key: String,
     websocket: bool,
+    forwarded_https: bool,
     /// The client address a trusted local proxy reported, if any.
     forwarded_for: Option<IpAddr>,
 }
@@ -432,7 +440,9 @@ fn parse_upgrade(head: &[u8], ws_path: Option<&str>, peer: SocketAddr) -> Option
         None
     };
 
-    Some(Upgrade { ws_key, websocket, forwarded_for })
+    let forwarded_https = is_trusted_proxy(peer)
+        && header("x-forwarded-proto").is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
+    Some(Upgrade { ws_key, websocket, forwarded_for, forwarded_https })
 }
 
 /// Why a request is not an upgrade to `ws_path`, for the log. `None` when

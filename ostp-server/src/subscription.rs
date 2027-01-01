@@ -70,6 +70,7 @@ pub struct SubscriptionSettings {
     pub name: String,
     pub update_interval_hours: u32,
     pub include_tls: bool,
+    pub include_wss: bool,
     pub include_udp: bool,
 }
 
@@ -194,6 +195,13 @@ impl SubscriptionService {
         if let (true, Some(t)) = (self.settings.include_tls, &self.tls) {
             let mut l = ShareLink::tls_for(key, &t.host, t.port, t.path.clone(), owndns).with_pk(self.server_pk);
             l.name = Some(title("TLS"));
+            l.dnsall = dnsall;
+            links.push(l.to_uri());
+        }
+        if let (true, Some(t)) = (self.settings.include_wss, &self.tls) {
+            let mut l = ShareLink::tls_for(key, &t.host, t.port, t.path.clone(), owndns).with_pk(self.server_pk);
+            l.transport = LinkTransport::Ws;
+            l.name = Some(title("WSS"));
             l.dnsall = dnsall;
             links.push(l.to_uri());
         }
@@ -394,6 +402,7 @@ impl SubscriptionService {
             .enumerate()
             .map(|(i, l)| {
                 let kind = match ShareLink::parse(l) {
+                    Ok(s) if s.transport == LinkTransport::Ws && s.tls => "WSS",
                     Ok(s) if s.tls => "TLS",
                     Ok(s) if s.transport == LinkTransport::Uot => "TCP",
                     _ => "UDP",
@@ -485,6 +494,7 @@ mod tests {
                 name: "vpn.example.com".into(),
                 update_interval_hours: 6,
                 include_tls: true,
+                include_wss: false,
                 include_udp: true,
             },
             tls: Some(TlsLink { host: "vpn.example.com".into(), port: 443, path: Some("/s3cr3tpath".into()) }),
@@ -698,6 +708,14 @@ x-device-model: PC
         assert_eq!(doc.links.len(), 1);
         assert!(doc.links[0].contains("tls=1"));
         assert_eq!(doc.usage, None);
+
+        svc.settings.include_tls = false;
+        svc.settings.include_wss = true;
+        let doc = svc.document("key-b").await;
+        assert_eq!(doc.links.len(), 1);
+        let link = ShareLink::parse(&doc.links[0]).unwrap();
+        assert_eq!(link.transport, LinkTransport::Ws);
+        assert!(link.tls);
     }
 
     #[tokio::test]

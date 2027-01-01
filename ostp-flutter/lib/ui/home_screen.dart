@@ -267,7 +267,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin, 
       },
       // The carrier is what lies under OSTP: UDP, or TCP (UoT) with optional TLS.
       "carrier": {
-        "mode": p?.transportMode ?? 'udp',
+        "mode": p?.transportMode == 'ws' && (p?.tls ?? false) ? 'wss' : (p?.transportMode ?? 'udp'),
         "ttl_desync": p?.ttlDesync ?? false,
         "ttl_desync_auto": true,
         "tls": (p?.transportMode != 'udp') && (p?.tls ?? false),
